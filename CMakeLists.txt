@@ -46,14 +46,14 @@ add_subdirectory("${ZWAYLAND_ROOT}/zwayland" "deps/zwayland")
 add_subdirectory("${ZWAYLAND_ROOT}/zwwm-protocols" "deps/zwwm-protocols")
 set(BUILD_TESTING ${VW_BUILD_TESTING})
 
-set(VW_WLR_LAYER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/wlr-layer-shell-unstable-v1-zwayland-client.h")
+set(VW_WLR_LAYER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/wlr-layer-shell-unstable-v1-zwayland-client.hpp")
 add_custom_command(
   OUTPUT "${VW_WLR_LAYER_HEADER}"
   COMMAND "$<TARGET_FILE:zwayland-scanner>" zwayland-client-header
-          "${ZWAYLAND_ROOT}/zwwm-protocols/protocols/wlr-layer-shell-unstable-v1.xml"
+          "${ZWAYLAND_ROOT}/zwwm-protocols/protocols/wlr-layer-shell-unstable-v1.zxml"
           "${VW_WLR_LAYER_HEADER}"
   DEPENDS zwayland-scanner
-          "${ZWAYLAND_ROOT}/zwwm-protocols/protocols/wlr-layer-shell-unstable-v1.xml"
+          "${ZWAYLAND_ROOT}/zwwm-protocols/protocols/wlr-layer-shell-unstable-v1.zxml"
   VERBATIM)
 add_custom_target(vw-protocol-headers DEPENDS "${VW_WLR_LAYER_HEADER}")
 

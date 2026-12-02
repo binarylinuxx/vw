@@ -5,12 +5,12 @@
 #include "vw/ipc.hpp"
 #include "roles/role.hpp"
 
-#include <wlr-data-control-unstable-v1-zwayland-client.h>
-#include <zwwm-focus-grab-v1-zwayland-client.h>
-#include <cursor-shape-zwayland-client.h>
-#include <text-input-v3-zwayland-client.h>
-#include <linux-dmabuf-zwayland-client.h>
-#include <wayland-zwayland-client.h>
+#include <wlr-data-control-unstable-v1-zwayland-client.hpp>
+#include <zwwm-focus-grab-v1-zwayland-client.hpp>
+#include <cursor-shape-zwayland-client.hpp>
+#include <text-input-v3-zwayland-client.hpp>
+#include <linux-dmabuf-zwayland-client.hpp>
+#include <wayland-zwayland-client.hpp>
 #include <zwayland/client/core.hpp>
 #include <zwayland/client/display.hpp>
 

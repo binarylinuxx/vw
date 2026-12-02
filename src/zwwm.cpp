@@ -1,9 +1,9 @@
 #include "vw/zwwm.hpp"
 
-#include <ext-zwwm-manager-v1-zwayland-client.h>
-#include <zwwm-tags-unstable-v1-zwayland-client.h>
-#include <zwwm-edge-swipe-v1-zwayland-client.h>
-#include <wayland-zwayland-client.h>
+#include <ext-zwwm-manager-v1-zwayland-client.hpp>
+#include <zwwm-tags-unstable-v1-zwayland-client.hpp>
+#include <zwwm-edge-swipe-v1-zwayland-client.hpp>
+#include <wayland-zwayland-client.hpp>
 #include <zwayland/client/core.hpp>
 #include <zwayland/client/display.hpp>
 

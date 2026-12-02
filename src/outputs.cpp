@@ -1,7 +1,7 @@
 #include "vw/outputs.hpp"
 
-#include <xdg-output-zwayland-client.h>
-#include <wayland-zwayland-client.h>
+#include <xdg-output-zwayland-client.hpp>
+#include <wayland-zwayland-client.hpp>
 #include <zwayland/client/core.hpp>
 #include <zwayland/client/display.hpp>
 

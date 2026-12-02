@@ -3,9 +3,9 @@
 // and enums the same way.
 #include "role.hpp"
 
-#include <wlr-layer-shell-unstable-v1-zwayland-client.h>
-#include <zwwm-layer-shell-v1-zwayland-client.h>
-#include <wayland-zwayland-client.h>
+#include <wlr-layer-shell-unstable-v1-zwayland-client.hpp>
+#include <zwwm-layer-shell-v1-zwayland-client.hpp>
+#include <wayland-zwayland-client.hpp>
 #include <zwayland/client/core.hpp>
 
 #include <algorithm>

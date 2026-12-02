@@ -1,9 +1,9 @@
 #include "vw/capture.hpp"
 
-#include <ext-zwwm-toplevels-unstable-v1-zwayland-client.h>
-#include <zwwm-capture-access-v1-zwayland-client.h>
-#include <zwwm-screencopy-view-unstable-v1-zwayland-client.h>
-#include <wayland-zwayland-client.h>
+#include <ext-zwwm-toplevels-unstable-v1-zwayland-client.hpp>
+#include <zwwm-capture-access-v1-zwayland-client.hpp>
+#include <zwwm-screencopy-view-unstable-v1-zwayland-client.hpp>
+#include <wayland-zwayland-client.hpp>
 #include <zwayland/client/core.hpp>
 #include <zwayland/client/display.hpp>
 

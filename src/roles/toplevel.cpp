@@ -3,9 +3,9 @@
 
 #include "vw/host.hpp"
 
-#include <xdg-shell-zwayland-client.h>
-#include <zwwm-decoration-manager-v1-zwayland-client.h>
-#include <wayland-zwayland-client.h>
+#include <xdg-shell-zwayland-client.hpp>
+#include <zwwm-decoration-manager-v1-zwayland-client.hpp>
+#include <wayland-zwayland-client.hpp>
 #include <zwayland/client/core.hpp>
 
 #include <algorithm>

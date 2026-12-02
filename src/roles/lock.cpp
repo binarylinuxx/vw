@@ -5,8 +5,8 @@
 
 #include "vw/host.hpp"
 
-#include <session-lock-zwayland-client.h>
-#include <wayland-zwayland-client.h>
+#include <session-lock-zwayland-client.hpp>
+#include <wayland-zwayland-client.hpp>
 #include <zwayland/client/core.hpp>
 
 #include <algorithm>

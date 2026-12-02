@@ -1,7 +1,7 @@
 #include "role.hpp"
 #include "vw/app.hpp"
 
-#include <wayland-zwayland-client.h>
+#include <wayland-zwayland-client.hpp>
 
 #include <stdexcept>
 
