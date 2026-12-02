@@ -557,13 +557,15 @@ std::pair<float, float> add_image(Scene& scene, const Bitmap& bitmap,
     return entry.source == pixels && entry.deep_source == bitmap.rgba16 && entry.width == width &&
            entry.height == height && entry.fit == fit;
   });
-  if (found == cache.end()) {
+  // Decided before the cache changes: erase and push_back invalidate `found`.
+  const bool missing = found == cache.end();
+  if (missing) {
     const DecodedImage source{static_cast<int>(bitmap.width), static_cast<int>(bitmap.height), {}, pixels,
                               bitmap.rgba16, {}, {}, {}, 0};
     if (cache.size() >= 16) cache.erase(cache.begin());
     cache.push_back({pixels, bitmap.rgba16, width, height, fit, fit_image(source, width, height, fit)});
   }
-  const Fitted& fitted = found == cache.end() ? cache.back().fitted : found->fitted;
+  const Fitted& fitted = missing ? cache.back().fitted : found->fitted;
   push_fitted(scene, fitted, style);
   return {fitted.width, fitted.height};
 }
