@@ -212,7 +212,7 @@ std::uint32_t clamped_add_subtract_full(std::uint32_t a, std::uint32_t b, std::u
   for (int shift = 0; shift < 32; shift += 8) {
     const int value = static_cast<int>(channel(a, shift)) + static_cast<int>(channel(b, shift)) -
                       static_cast<int>(channel(c, shift));
-    result |= std::uint32_t{std::saturate_cast<std::uint8_t>(value)} << shift;
+    result |= std::uint32_t{std::saturating_cast<std::uint8_t>(value)} << shift;
   }
   return result;
 }
@@ -223,7 +223,7 @@ std::uint32_t clamped_add_subtract_half(std::uint32_t a, std::uint32_t b, std::u
   for (int shift = 0; shift < 32; shift += 8) {
     const int x = static_cast<int>(channel(average, shift));
     const int y = static_cast<int>(channel(c, shift));
-    result |= std::uint32_t{std::saturate_cast<std::uint8_t>(x + (x - y) / 2)} << shift;
+    result |= std::uint32_t{std::saturating_cast<std::uint8_t>(x + (x - y) / 2)} << shift;
   }
   return result;
 }
@@ -523,7 +523,7 @@ constexpr std::array<std::uint8_t, 12> cat6{254, 254, 243, 230, 196, 177, 153, 1
 
 constexpr int bps = 32;
 
-std::uint8_t clip8(int value) { return std::saturate_cast<std::uint8_t>(value); }
+std::uint8_t clip8(int value) { return std::saturating_cast<std::uint8_t>(value); }
 
 int mul1(int a) { return ((a * 20091) >> 16) + a; }
 int mul2(int a) { return (a * 35468) >> 16; }
@@ -1195,7 +1195,7 @@ void apply_alpha(DecodedRaster& image, std::span<const std::uint8_t> chunk) {
       else if (x == 0) predicted = p[-static_cast<std::ptrdiff_t>(width)];
       else if (filter == 1) predicted = p[-1];
       else if (filter == 2) predicted = p[-static_cast<std::ptrdiff_t>(width)];
-      else predicted = std::saturate_cast<std::uint8_t>(p[-1] + p[-static_cast<std::ptrdiff_t>(width)] - p[-static_cast<std::ptrdiff_t>(width) - 1]);
+      else predicted = std::saturating_cast<std::uint8_t>(p[-1] + p[-static_cast<std::ptrdiff_t>(width)] - p[-static_cast<std::ptrdiff_t>(width) - 1]);
       *p = static_cast<std::uint8_t>(*p + predicted);
     }
   for (std::size_t i = 0; i < alpha.size(); ++i)
