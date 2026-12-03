@@ -95,7 +95,7 @@ class Pipewire {
         offset += static_cast<ssize_t>(sizeof(inotify_event) + event->len);
       }
     }
-    std::lock_guard guard(initialization_);
+    std::lock_guard _(initialization_);
     if (loop_ != nullptr && !connected_.load()) {
       // PipeWire went away: drop the dead connection, show no devices, and
       // reconnect now if its socket is already back, else when it appears.
@@ -111,14 +111,14 @@ class Pipewire {
   }
 
   bool start() {
-    std::lock_guard guard(initialization_);
+    std::lock_guard _(initialization_);
     if (attempted_) return connected_.load();
     attempted_ = true;
     return connect();
   }
 
   std::string error() {
-    std::lock_guard guard(snapshot_mutex_);
+    std::lock_guard _(snapshot_mutex_);
     return error_;
   }
 
@@ -243,7 +243,7 @@ class Pipewire {
 
   std::shared_ptr<const Snapshot> snapshot() {
     (void)start();
-    std::lock_guard guard(snapshot_mutex_);
+    std::lock_guard _(snapshot_mutex_);
     if (!snapshot_) snapshot_ = std::make_shared<Snapshot>();
     return snapshot_;
   }
@@ -259,20 +259,20 @@ class Pipewire {
     next->default_sink = default_sink_;
     next->default_source = default_source_;
     {
-      std::lock_guard guard(snapshot_mutex_);
+      std::lock_guard _(snapshot_mutex_);
       snapshot_ = std::move(next);
     }
     wake();
   }
 
   void publish_empty(std::string why) {
-    std::lock_guard guard(snapshot_mutex_);
+    std::lock_guard _(snapshot_mutex_);
     snapshot_ = std::make_shared<Snapshot>();
     error_ = std::move(why);
   }
 
   void set_error(std::string why) {
-    std::lock_guard guard(snapshot_mutex_);
+    std::lock_guard _(snapshot_mutex_);
     error_ = std::move(why);
   }
 
@@ -343,8 +343,7 @@ class Pipewire {
 
   void wake() {
     const std::uint64_t one = 1;
-    const auto result = write(event_, &one, sizeof(one));
-    (void)result;
+    const auto _ = write(event_, &one, sizeof(one));
   }
   static void update(std::string& value, const spa_dict* properties, const char* key) {
     const char* text = properties == nullptr ? nullptr : spa_dict_lookup(properties, key);

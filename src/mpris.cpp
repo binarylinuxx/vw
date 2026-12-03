@@ -133,7 +133,7 @@ class MprisService {
 
   Snapshot snapshot() {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return snapshot_;
   }
   dbus::Monitor& monitor() {
@@ -145,11 +145,11 @@ class MprisService {
   void refresh(dbus::Connection* bus) {
     std::string previous;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       previous = snapshot_.active_service;
     }
     Snapshot next = fetch_snapshot(bus, previous);
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     snapshot_ = std::move(next);
   }
 

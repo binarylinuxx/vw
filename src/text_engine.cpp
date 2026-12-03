@@ -1362,20 +1362,20 @@ Engine& engine() {
 
 TextLayout layout_text(std::string_view text, const FontSpec& font, const LayoutOptions& options) {
   Engine& e = engine();
-  std::lock_guard lock(e.mutex);
+  std::lock_guard _(e.mutex);
   return e.layout(text, font, options);
 }
 
 TextRaster rasterize_layout(const TextLayout& layout, bool alpha_mask, const std::array<float, 4>& color,
                             int quarter_x, int quarter_y, bool padded) {
   Engine& e = engine();
-  std::lock_guard lock(e.mutex);
+  std::lock_guard _(e.mutex);
   return e.rasterize(layout, alpha_mask, color, quarter_x, quarter_y, padded);
 }
 
 void outline_layout(const TextLayout& layout, double x, double y, OutlineSink& sink) {
   Engine& e = engine();
-  std::lock_guard lock(e.mutex);
+  std::lock_guard _(e.mutex);
   e.outline(layout, x, y, sink);
 }
 

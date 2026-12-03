@@ -41,8 +41,7 @@ struct SnapshotReader {
   bool done = false;
   std::string error;
 
-  void observe(Proxy& proxy, std::uint32_t opcode, zwayland::wire::MessageParser& parser) {
-    (void)proxy;
+  void observe(Proxy&, std::uint32_t opcode, zwayland::wire::MessageParser& parser) {
     switch (opcode) {
       case generated::ZWAYLAND_EXT_ZWWM_SNAPSHOT_V1_EVENT_STATUS_OPCODE:
         data = Json{{"protocol_version", parser.read_uint()}, {"outputs", parser.read_uint()},

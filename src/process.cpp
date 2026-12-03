@@ -126,7 +126,7 @@ std::string poll_command(const std::string& command, double interval) {
       try { result = run_command(command); } catch (...) {}
       bool changed = false;
       {
-        std::lock_guard guard(service->mutex);
+        std::lock_guard _(service->mutex);
         PollEntry& done = service->entries[command];
         if (result && *result != done.output) {
           done.output = std::move(*result);
@@ -137,8 +137,7 @@ std::string poll_command(const std::string& command, double interval) {
       }
       if (changed) {
         const std::uint64_t one = 1;
-        const ssize_t signaled = write(service->signal.get(), &one, sizeof(one));
-        (void)signaled;
+        const ssize_t _ = write(service->signal.get(), &one, sizeof(one));
       }
     }).detach();
   }

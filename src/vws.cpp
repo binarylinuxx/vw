@@ -357,7 +357,7 @@ std::uint16_t peek_flags(const std::string& path) {
   std::error_code error;
   const auto modified = std::filesystem::last_write_time(path, error);
   if (error) return 0;
-  const std::lock_guard lock(mutex);
+  const std::lock_guard _(mutex);
   if (const auto found = cache.find(path); found != cache.end() && found->second.modified == modified)
     return found->second.flags;
   std::uint16_t flags = 0;

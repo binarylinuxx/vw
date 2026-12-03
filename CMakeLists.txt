@@ -62,9 +62,9 @@ add_custom_target(vw-protocol-headers DEPENDS "${VW_WLR_LAYER_HEADER}")
 add_executable(vw-shaderc tools/vw-shaderc.cpp src/vws.cpp)
 add_executable(vw::shaderc ALIAS vw-shaderc)
 add_executable(vw-unicodegen EXCLUDE_FROM_ALL tools/vw-unicodegen.cpp)
-target_compile_features(vw-unicodegen PRIVATE cxx_std_23)
+target_compile_features(vw-unicodegen PRIVATE cxx_std_26)
 set_target_properties(vw-shaderc PROPERTIES EXPORT_NAME shaderc)
-target_compile_features(vw-shaderc PRIVATE cxx_std_23)
+target_compile_features(vw-shaderc PRIVATE cxx_std_26)
 target_compile_options(vw-shaderc PRIVATE -Wall -Wextra -Wpedantic)
 # Where `#include <vw/shader.glsl>` resolves: the source tree, then the install.
 target_compile_definitions(vw-shaderc PRIVATE
@@ -79,15 +79,7 @@ foreach(shader IN LISTS VW_SHADER_NAMES)
                     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.comp")
   list(APPEND VW_SHADER_OUTPUTS "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.vws")
 endforeach()
-set(VW_BUILTIN_SHADERS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/vw_builtin_shaders.hpp")
-add_custom_command(
-  OUTPUT "${VW_BUILTIN_SHADERS_HEADER}"
-  COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${VW_BUILTIN_SHADERS_HEADER}" "-DNAMES=${VW_SHADER_NAMES}"
-          "-DINPUTS=${VW_SHADER_OUTPUTS}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedShaders.cmake"
-  DEPENDS ${VW_SHADER_OUTPUTS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedShaders.cmake"
-  COMMENT "Embedding vw's built-in shaders"
-  VERBATIM)
-add_custom_target(vw-shaders DEPENDS "${VW_BUILTIN_SHADERS_HEADER}")
+add_custom_target(vw-shaders DEPENDS ${VW_SHADER_OUTPUTS})
 
 # libvw: the C++ API (vw/vw.hpp). Wayland, Vulkan and the toolkit libraries
 # are private, so consumers only need nlohmann_json.
@@ -177,12 +169,13 @@ if(VW_STATIC)
     target_sources(vw_core PRIVATE ${sources})
   endforeach()
 endif()
-# Built-in shaders are embedded (vw_builtin_shaders.hpp); VW_SHADER_DIR can
-# point at newer .vws files while working on them.
+# Built-in shaders are #embed-ed into renderer.cpp; VW_SHADER_DIR can point
+# at newer .vws files while working on them.
 target_compile_definitions(vw_core PRIVATE VW_VERSION="${PROJECT_VERSION}"
   # Shaders compiled at runtime find <vw/shader.glsl> here.
   VW_SHADER_INCLUDE_DIRS="${CMAKE_CURRENT_SOURCE_DIR}/include:${CMAKE_INSTALL_FULL_INCLUDEDIR}")
 target_compile_options(vw_core PRIVATE -Wall -Wextra -Wpedantic)
+set_source_files_properties(src/renderer.cpp src/init.cpp PROPERTIES COMPILE_OPTIONS -Wno-c23-extensions)
 
 install(TARGETS vw_core vw-shaderc EXPORT vwTargets
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -231,18 +224,7 @@ if(VW_WITH_FACET)
 endif()
 if(VW_WITH_LUA)
   find_package(Lua 5.4 REQUIRED)
-  set(VW_TEMPLATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/templates/default")
-  set(VW_TEMPLATE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/vw_project_template.hpp")
-  add_custom_command(
-    OUTPUT "${VW_TEMPLATE_HEADER}"
-    COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${VW_TEMPLATE_HEADER}" "-DTEMPLATE_DIR=${VW_TEMPLATE_DIR}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedTemplates.cmake"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedTemplates.cmake"
-            "${VW_TEMPLATE_DIR}/CMakeLists.txt" "${VW_TEMPLATE_DIR}/main.cpp"
-            "${VW_TEMPLATE_DIR}/.gitignore" "${VW_TEMPLATE_DIR}/flake.nix"
-    VERBATIM)
   add_executable(vw
-    "${VW_TEMPLATE_HEADER}"
     src/init.cpp
     src/main.cpp
     src/lua/animation.cpp

@@ -125,7 +125,7 @@ DecodeCache& decode_cache() {
 
 std::shared_ptr<const DecodedImage> cached_image(const std::string& key, std::filesystem::file_time_type modified) {
   DecodeCache& cache = decode_cache();
-  std::lock_guard lock(cache.mutex);
+  std::lock_guard _(cache.mutex);
   const auto found = cache.entries.find(key);
   if (found != cache.entries.end() && found->second->modified == modified) return found->second;
   return nullptr;
@@ -154,7 +154,7 @@ std::shared_ptr<const DecodedImage> decode_image(const std::filesystem::path& pa
                                error.what());
     }
   } catch (...) {
-    std::lock_guard lock(cache.mutex);
+    std::lock_guard _(cache.mutex);
     cache.failed[key] = modified;
     throw;
   }
@@ -187,7 +187,7 @@ std::shared_ptr<const DecodedImage> decode_image(const std::filesystem::path& pa
     proxy->rgba16 = {};
     stored = proxy;
   }
-  std::lock_guard lock(cache.mutex);
+  std::lock_guard _(cache.mutex);
   cache.entries[key] = stored;
   cache.failed.erase(key);
   return decoded;
@@ -195,7 +195,7 @@ std::shared_ptr<const DecodedImage> decode_image(const std::filesystem::path& pa
 
 bool failed_before(const std::string& key, std::filesystem::file_time_type modified) {
   DecodeCache& cache = decode_cache();
-  std::lock_guard lock(cache.mutex);
+  std::lock_guard _(cache.mutex);
   const auto found = cache.failed.find(key);
   return found != cache.failed.end() && found->second == modified;
 }
@@ -207,7 +207,7 @@ class Loader {
   Loader() : event_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
   ~Loader() {
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       stopping_ = true;
     }
     wake_.notify_all();
@@ -218,7 +218,7 @@ class Loader {
   void enqueue(std::filesystem::path path, int width, int height) {
     const std::string key = decode_key(path, width, height);
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       if (!queued_.insert(key).second) return;
       jobs_.push_back({std::move(path), width, height, key});
       if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
@@ -256,8 +256,7 @@ class Loader {
       lock.lock();
       queued_.erase(job.key);
       const std::uint64_t one = 1;
-      const auto written = write(event_, &one, sizeof(one));
-      (void)written;
+      const auto _ = write(event_, &one, sizeof(one));
     }
   }
 
@@ -523,7 +522,7 @@ std::optional<std::pair<float, float>> image_size(const std::filesystem::path& p
     static std::unordered_map<std::string, Entry> cache;
     const auto modified = std::filesystem::last_write_time(path);
     const auto key = path.string();
-    std::lock_guard lock(mutex);
+    std::lock_guard _(mutex);
     if (const auto it = cache.find(key); it != cache.end() && it->second.modified == modified)
       return it->second.size;
     std::ifstream file(path, std::ios::binary);
@@ -551,7 +550,7 @@ std::pair<float, float> add_image(Scene& scene, const Bitmap& bitmap,
   if (bitmap.empty() || (bitmap.rgba16 ? bitmap.rgba16->size() : bitmap.rgba->size()) != count)
     throw std::invalid_argument("bitmap pixels do not match its size");
   const Pixels pixels = bitmap.rgba16 ? Pixels{} : bitmap.rgba;
-  std::lock_guard lock(fitted_mutex);
+  std::lock_guard _(fitted_mutex);
   auto& cache = fitted_bitmaps();
   const auto found = std::ranges::find_if(cache, [&](const FittedBitmap& entry) {
     return entry.source == pixels && entry.deep_source == bitmap.rgba16 && entry.width == width &&
@@ -585,7 +584,7 @@ const DecodedImage& playing_frame(const DecodedImage& image) {
   const auto now = animation_time();
   std::chrono::steady_clock::time_point start;
   {
-    std::lock_guard lock(mutex);
+    std::lock_guard _(mutex);
     if (started.size() > 256) started.clear();
     start = started.try_emplace(&image, now).first->second;
   }
@@ -635,14 +634,14 @@ bool add_image(Scene& scene, const std::filesystem::path& path, float width, flo
     key = path.string() + '\x1f' + std::to_string(static_cast<int>(fit)) + '\x1f' +
           std::to_string(width) + 'x' + std::to_string(height) + '\x1f' +
           std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count());
-    std::lock_guard lock(fitted_mutex);
+    std::lock_guard _(fitted_mutex);
     for (const auto& [entry_key, fitted] : fitted_cache())
       if (entry_key == key) return push(fitted);
   }
 
   const Fitted fitted = fit_image(*decode_image(path, width, height), width, height, fit);
   if (sized) {
-    std::lock_guard lock(fitted_mutex);
+    std::lock_guard _(fitted_mutex);
     auto& cache = fitted_cache();
     if (cache.size() >= 64) cache.erase(cache.begin());
     cache.emplace_back(key, fitted);

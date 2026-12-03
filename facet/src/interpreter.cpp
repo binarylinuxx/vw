@@ -248,8 +248,9 @@ std::optional<vw::Color> parse_color(std::string_view text) {
   if ((text.size() != 7 && text.size() != 9) || text.front() != '#') return std::nullopt;
   std::uint32_t value = 0;
   const auto digits = text.substr(1);
-  const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value, 16);
-  if (error != std::errc{} || end != digits.data() + digits.size()) return std::nullopt;
+  if (const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value, 16);
+      !parsed || parsed.ptr != digits.data() + digits.size())
+    return std::nullopt;
   return text.size() == 7 ? vw::rgb(value) : vw::rgba(value);
 }
 
@@ -321,8 +322,8 @@ struct Evaluator {
       case K::number: {
         // from_chars, not stod: the locale must not change what 1.5 means.
         double number = 0;
-        const auto [end, failure] = std::from_chars(expr.text.data(), expr.text.data() + expr.text.size(), number);
-        if (failure != std::errc{} || end != expr.text.data() + expr.text.size())
+        if (const auto parsed = std::from_chars(expr.text.data(), expr.text.data() + expr.text.size(), number);
+            !parsed || parsed.ptr != expr.text.data() + expr.text.size())
           error(expr.at, "'" + expr.text + "' is not a number");
         return Value(number);
       }
@@ -850,8 +851,8 @@ class Builder {
   float percent(const Expr& expr, std::string_view name) {
     const std::string number = expr.text.substr(0, expr.text.size() - 1);
     double share = 0;
-    const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), share);
-    if (error != std::errc{} || end != number.data() + number.size())
+    if (const auto parsed = std::from_chars(number.data(), number.data() + number.size(), share);
+        !parsed || parsed.ptr != number.data() + number.size())
       evaluator_.error(expr.at, "a relative size is a number and %: \"100%\"");
     const bool horizontal = name == "width" || name == "max_width";
     const bool vertical = name == "height" || name == "item_height";

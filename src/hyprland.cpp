@@ -63,7 +63,7 @@ class EventSubscriber {
     return signaled;
   }
   Event last() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return last_;
   }
 
@@ -107,7 +107,7 @@ class EventSubscriber {
         const std::string_view line(pending.data(), newline);
         const std::size_t separator = line.find(">>");
         {
-          std::lock_guard lock(mutex_);
+          std::lock_guard _(mutex_);
           last_.name = std::string(line.substr(0, separator));
           last_.data = separator == std::string_view::npos
               ? std::string{} : std::string(line.substr(separator + 2));
@@ -118,8 +118,7 @@ class EventSubscriber {
       }
       if (received) {
         const std::uint64_t one = 1;
-        const ssize_t signaled = write(signal_.get(), &one, sizeof(one));
-        (void)signaled;
+        const ssize_t _ = write(signal_.get(), &one, sizeof(one));
       }
     }
   }

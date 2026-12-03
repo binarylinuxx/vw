@@ -252,7 +252,7 @@ class Service {
     return {running_, error_};
   }
   bool running() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return running_;
   }
   int fd() const { return event_; }
@@ -263,17 +263,17 @@ class Service {
     return changed;
   }
   std::uint64_t generation() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return generation_;
   }
 
   // Rebuilt only when the model changed since the last call for this view.
   std::vector<Notification> snapshot(View view) {
-    std::lock_guard cache_lock(cache_mutex_);
+    std::lock_guard _(cache_mutex_);
     Cache& cache = caches_[static_cast<std::size_t>(view)];
     std::vector<Record> matching;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       if (cache.generation == generation_) return cache.items;
       cache.generation = generation_;
       for (auto record = records_.rbegin(); record != records_.rend(); ++record) {
@@ -305,7 +305,7 @@ class Service {
     std::vector<Signal> signals;
     bool found = false;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       if (Record* record = find(id)) {
         found = true;
         record->kept = false;
@@ -319,20 +319,20 @@ class Service {
     return found;
   }
   void hide_popup(std::uint32_t id) {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     if (Record* record = find(id); record != nullptr && record->popup) {
       record->popup = false;
       changed_locked();
     }
   }
   void hide_popups() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     hide_popups_locked();
   }
   bool invoke(std::uint32_t id, const std::string& key) {
     std::vector<Signal> signals;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       Record* record = find(id);
       if (record == nullptr || record->closed || std::ranges::find(record->actions, key, &Action::key) == record->actions.end())
         return false;
@@ -351,7 +351,7 @@ class Service {
   bool activate(std::uint32_t id) {
     std::string key;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const Record* record = find(id);
       if (record == nullptr || record->closed) return false;
       if (std::ranges::find(record->actions, "default", &Action::key) != record->actions.end()) key = "default";
@@ -363,7 +363,7 @@ class Service {
   void clear() {
     std::vector<Signal> signals;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       for (Record& record : records_) {
         record.kept = false;
         record.popup = false;
@@ -375,11 +375,11 @@ class Service {
     emit(signals);
   }
   bool dnd() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return dnd_;
   }
   void set_dnd(bool enabled) {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     if (dnd_ == enabled) return;
     dnd_ = enabled;
     if (enabled) hide_popups_locked();
@@ -401,8 +401,7 @@ class Service {
   void changed_locked() {
     ++generation_;
     const std::uint64_t one = 1;
-    const auto written = write(event_, &one, sizeof(one));
-    (void)written;
+    const auto _ = write(event_, &one, sizeof(one));
   }
   void hide_popups_locked() {
     bool any = false;
@@ -437,7 +436,7 @@ class Service {
 
   void emit(const std::vector<Signal>& signals) {
     if (signals.empty()) return;
-    std::lock_guard connection_lock(connection_mutex_);
+    std::lock_guard _(connection_mutex_);
     if (connection_ == nullptr) return;
     for (const Signal& signal : signals) {
       std::vector<Value> body{Value::uint32(signal.id)};
@@ -499,7 +498,7 @@ class Service {
     std::vector<Signal> signals;
     std::uint32_t id = 0;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       record.popup = !dnd_ || record.urgency == 2;
       // What this one replaces: replaces_id, else an open one with its tag.
       Record* previous = replaces != 0 ? find(replaces) : nullptr;
@@ -543,7 +542,7 @@ class Service {
     }
     auto next = Clock::time_point::max();
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       for (const Record& record : records_)
         if (!record.closed && record.expire_timeout > 0) next = std::min(next, record.expires);
     }
@@ -553,7 +552,7 @@ class Service {
       expiry_ = 0;
       std::vector<Signal> signals;
       {
-        std::lock_guard lock(mutex_);
+        std::lock_guard _(mutex_);
         const auto now = Clock::now();
         for (Record& record : records_)
           if (!record.closed && record.expire_timeout > 0 && record.expires <= now)
@@ -571,7 +570,7 @@ class Service {
   void close_by_sender(std::uint32_t id) {
     std::vector<Signal> signals;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       if (Record* record = find(id); record != nullptr && !record->closed) {
         close_locked(*record, withdrawn, signals);
         prune_locked();
@@ -613,7 +612,7 @@ class Service {
       owned = true;
       connection->on_closed([this] {
         {
-          std::lock_guard lock(mutex_);
+          std::lock_guard _(mutex_);
           running_ = false;
           error_ = "notification D-Bus connection closed";
           changed_locked();
@@ -621,11 +620,11 @@ class Service {
         loop_.quit();
       });
       {
-        std::lock_guard connection_lock(connection_mutex_);
+        std::lock_guard _(connection_mutex_);
         connection_ = connection.get();
       }
       {
-        std::lock_guard lock(mutex_);
+        std::lock_guard _(mutex_);
         running_ = true;
         ready_ = true;
         changed_locked();
@@ -633,7 +632,7 @@ class Service {
       ready_condition_.notify_all();
       if (!stop.stop_requested()) loop_.run();
     } catch (const std::exception& error) {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       error_ = error.what();
     }
     if (expiry_ != 0) {
@@ -641,11 +640,11 @@ class Service {
       expiry_ = 0;
     }
     {
-      std::lock_guard connection_lock(connection_mutex_);
+      std::lock_guard _(connection_mutex_);
       connection_ = nullptr;
     }
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       running_ = false;
     }
     if (connection != nullptr) {
@@ -654,7 +653,7 @@ class Service {
       connection.reset();
     }
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       ready_ = true;
       changed_locked();
     }

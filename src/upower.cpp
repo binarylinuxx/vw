@@ -72,7 +72,7 @@ class Service {
 
   Snapshot snapshot() {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return snapshot_;
   }
   dbus::Monitor& monitor() {
@@ -105,7 +105,7 @@ class Service {
         for (const dbus::Value& entry : list->items) next.profiles.push_back(dbus::get_string(&entry, "Profile"));
       break;
     }
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     snapshot_ = std::move(next);
   }
 

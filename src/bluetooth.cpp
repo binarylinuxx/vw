@@ -44,7 +44,7 @@ class Service {
 
   Snapshot snapshot() {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     Snapshot result = snapshot_;
     for (auto& device : result.devices) device.busy = busy_.contains(device.path);
     return result;
@@ -54,7 +54,7 @@ class Service {
     return monitor_;
   }
   std::string last_error() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return error_;
   }
 
@@ -63,7 +63,7 @@ class Service {
   void device_call(const std::string& path, const char* method,
                    std::function<void(dbus::Connection*)> then = {}) {
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       busy_.insert(path);
       error_.clear();
     }
@@ -73,7 +73,7 @@ class Service {
       bus->call_async(Message::method_call(bluez, path, device_interface, method), 60000,
                       [this, bus, path, then = std::move(then)](const Message* reply, const std::string& error) {
                         {
-                          std::lock_guard lock(mutex_);
+                          std::lock_guard _(mutex_);
                           busy_.erase(path);
                           // BlueZ errors read "org.bluez.Error.X: message"; keep the message.
                           if (reply == nullptr) {
@@ -140,7 +140,7 @@ class Service {
       if (a.paired != b.paired) return a.paired;
       return a.name < b.name;
     });
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     snapshot_ = std::move(next);
   }
 

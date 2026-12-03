@@ -100,10 +100,10 @@ struct Cava {
     std::size_t index = 0;
     for (const char* at = frame.data(); at < frame.data() + frame.size() && index < bars.size();) {
       int value = 0;
-      const auto [end, error] = std::from_chars(at, frame.data() + frame.size(), value);
-      if (error != std::errc{}) break;
+      const auto parsed = std::from_chars(at, frame.data() + frame.size(), value);
+      if (!parsed) break;
       bars[index++] = std::clamp(static_cast<float>(value) / max_value, 0.0F, 1.0F);
-      at = end + 1;  // past the ';'
+      at = parsed.ptr + 1;  // past the ';'
     }
     return index > 0;
   }

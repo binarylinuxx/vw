@@ -1776,8 +1776,7 @@ int signal_pipe_write = -1;
 void forward_signal(int number) {
   const int saved = errno;
   const auto byte = static_cast<unsigned char>(number);
-  const ssize_t written = write(signal_pipe_write, &byte, 1);
-  (void)written;
+  const ssize_t _ = write(signal_pipe_write, &byte, 1);
   errno = saved;
 }
 

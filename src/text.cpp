@@ -139,7 +139,7 @@ class TextRenderer {
   std::shared_ptr<const TextBitmap> render(const TextKey& key, float size,
                                            float max_width,
                                            const std::array<float, 4>& color) {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     if (const auto found = cache_.find(key); found != cache_.end()) {
       lru_.splice(lru_.begin(), lru_, found->second.lru);
       return found->second.bitmap;

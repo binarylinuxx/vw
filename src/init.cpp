@@ -1,7 +1,5 @@
 #include "init.hpp"
 
-#include "vw_project_template.hpp"
-
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -105,6 +103,28 @@ int fail(std::string_view message) {
   std::cerr << "vw: " << message << '\n';
   return EXIT_FAILURE;
 }
+
+namespace project_template {
+
+constexpr char cmakelists_text[] = {
+#embed "../templates/default/CMakeLists.txt"
+};
+constexpr char main_cpp_text[] = {
+#embed "../templates/default/main.cpp"
+};
+constexpr char gitignore_text[] = {
+#embed "../templates/default/.gitignore"
+};
+constexpr char flake_nix_text[] = {
+#embed "../templates/default/flake.nix"
+};
+
+constexpr std::string_view cmakelists{cmakelists_text, sizeof cmakelists_text};
+constexpr std::string_view main_cpp{main_cpp_text, sizeof main_cpp_text};
+constexpr std::string_view gitignore{gitignore_text, sizeof gitignore_text};
+constexpr std::string_view flake_nix{flake_nix_text, sizeof flake_nix_text};
+
+}  // namespace project_template
 
 }  // namespace
 

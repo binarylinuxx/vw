@@ -415,8 +415,9 @@ std::optional<Color> parse_color(std::string_view text) {
     }
     if (hex.size() != 6 && hex.size() != 8) return std::nullopt;
     std::uint32_t value = 0;
-    const auto result = std::from_chars(hex.data(), hex.data() + hex.size(), value, 16);
-    if (result.ec != std::errc{} || result.ptr != hex.data() + hex.size()) return std::nullopt;
+    if (const auto parsed = std::from_chars(hex.data(), hex.data() + hex.size(), value, 16);
+        !parsed || parsed.ptr != hex.data() + hex.size())
+      return std::nullopt;
     if (hex.size() == 6) value = value << 8U | 0xFFU;
     return Color{((value >> 24U) & 255U) / 255.0, ((value >> 16U) & 255U) / 255.0, ((value >> 8U) & 255U) / 255.0,
                  (value & 255U) / 255.0};
@@ -1677,10 +1678,9 @@ class Renderer {
       if (server != nullptr && (server->name == "linearGradient" || server->name == "radialGradient"))
         return set_gradient(*server, opacity, style, box);
       if (server != nullptr && server->name == "solidColor") {
-        const Style solid = computed(*server, style);
+        const Style _ = computed(*server, style);
         color = parse_color(server->get("solid-color")).value_or(Color{0, 0, 0, 1});
         kind = Paint::Kind::color;
-        (void)solid;
       } else {
         kind = paint.fallback_kind;
         color = paint.fallback;

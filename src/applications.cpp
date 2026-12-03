@@ -276,7 +276,7 @@ Installed describe(const std::string& id, const fs::path& path, DesktopFile file
 class Catalog {
  public:
   std::vector<Installed> all() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     refresh();
     std::vector<Installed> result;
     result.reserve(entries_.size());
@@ -284,7 +284,7 @@ class Catalog {
     return result;
   }
   std::optional<Installed> find(const std::string& id) {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     refresh();
     const auto found = entries_.find(id);
     if (found == entries_.end()) return std::nullopt;

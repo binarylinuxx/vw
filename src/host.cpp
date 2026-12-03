@@ -45,17 +45,17 @@ std::atomic_bool grab_active = false;
 }  // namespace
 
 Size toplevel_size() {
-  std::lock_guard guard(host_mutex());
+  std::lock_guard _(host_mutex());
   return toplevel().size;
 }
 
 void request_toplevel_size(std::uint32_t width, std::uint32_t height) {
-  std::lock_guard guard(host_mutex());
+  std::lock_guard _(host_mutex());
   if (!toplevel().configured) toplevel().size = {width, height};
 }
 
 void set_toplevel_size(std::uint32_t width, std::uint32_t height) {
-  std::lock_guard guard(host_mutex());
+  std::lock_guard _(host_mutex());
   auto& state = toplevel();
   if (width != 0) state.size.width = width;
   if (height != 0) state.size.height = height;
@@ -75,18 +75,18 @@ bool toplevel_server_decorated() { return server_decorated.load(); }
 void set_toplevel_server_decorated(bool server) { server_decorated.store(server); }
 
 LockSurfaceContext lock_surface_context() {
-  std::lock_guard guard(host_mutex());
+  std::lock_guard _(host_mutex());
   return lock().context;
 }
 
 void set_lock_surface_context(std::uint32_t width, std::uint32_t height,
                               const std::string& output) {
-  std::lock_guard guard(host_mutex());
+  std::lock_guard _(host_mutex());
   lock().context = {width, height, output};
 }
 
 void configure_session_authentication(std::string service, std::string pam_conf) {
-  std::lock_guard guard(host_mutex());
+  std::lock_guard _(host_mutex());
   lock().pam_service = std::move(service);
   lock().pam_conf = std::move(pam_conf);
 }
@@ -105,7 +105,7 @@ bool session_authenticate(std::string_view password) {
   std::string service;
   std::string conf;
   {
-    std::lock_guard guard(host_mutex());
+    std::lock_guard _(host_mutex());
     service = lock().pam_service;
     conf = lock().pam_conf;
   }

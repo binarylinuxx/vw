@@ -443,7 +443,7 @@ Capturer& capturer() {
 // the next call starts over.
 template <typename Work>
 auto with_capturer(Work&& work) {
-  std::lock_guard lock(capturer_mutex);
+  std::lock_guard _(capturer_mutex);
   try {
     return work(capturer());
   } catch (...) {

@@ -24,12 +24,22 @@
 #include <unistd.h>
 
 #include "vws.hpp"
-// Generated at build time: vw's own shaders, compiled to .vws and embedded,
-// so the library never searches the filesystem for them.
-#include "vw_builtin_shaders.hpp"
 
 namespace vw {
 namespace {
+
+alignas(4) constexpr std::uint8_t rounded_rect_vws[] = {
+#embed "shaders/rounded_rect.vws"
+};
+alignas(4) constexpr std::uint8_t raster_vws[] = {
+#embed "shaders/raster.vws"
+};
+
+std::span<const std::uint8_t> builtin_shader(std::string_view name) {
+  if (name == "rounded_rect") return rounded_rect_vws;
+  if (name == "raster") return raster_vws;
+  return {};
+}
 
 void check(VkResult result, const char* operation) {
   if (result != VK_SUCCESS) {
@@ -77,7 +87,7 @@ LoadedShader load_builtin(std::string_view name) {
     std::error_code error;
     if (std::filesystem::exists(path, error)) return load_shader_file(path);
   }
-  const std::span<const std::uint8_t> embedded = builtin_shaders::find(name);
+  const std::span<const std::uint8_t> embedded = builtin_shader(name);
   if (embedded.empty()) throw std::runtime_error("vw was built without its " + std::string(name) + " shader");
   return load_shader(embedded, "built-in " + std::string(name));
 }

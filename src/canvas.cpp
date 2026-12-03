@@ -415,7 +415,7 @@ std::pair<float, float> add_canvas(Scene& scene, std::string_view id,
   static std::unordered_map<std::string, std::unique_ptr<Canvas>> cache;
   const auto width = static_cast<std::uint32_t>(std::ceil(style.width));
   const auto height = static_cast<std::uint32_t>(std::ceil(style.height));
-  std::lock_guard lock(mutex);
+  std::lock_guard _(mutex);
   auto found = cache.find(std::string(id));
   if (found == cache.end() || !found->second->matches(code, width, height)) {
     auto canvas = std::make_unique<Canvas>(std::string(code), std::string(id), width, height);

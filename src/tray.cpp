@@ -177,12 +177,12 @@ class Tray {
   }
   bool available() {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return watcher_present_;
   }
   std::vector<Item> items() {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     std::vector<Item> result;
     for (const auto& key : order_) result.push_back(entries_.at(key).item);
     return result;
@@ -190,7 +190,7 @@ class Tray {
   // Bus name and path of an item, or nullopt.
   std::optional<std::pair<std::string, std::string>> address(const std::string& id) {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     const auto found = entries_.find(id);
     if (found == entries_.end()) return std::nullopt;
     return std::pair{found->second.bus, found->second.path};
@@ -198,7 +198,7 @@ class Tray {
 
   void invalidate_menu(const std::string& id) {
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = entries_.find(id);
       if (found != entries_.end()) found->second.menu.reset();
     }
@@ -208,7 +208,7 @@ class Tray {
   // Bus name and menu object of an item, or nullopt without a menu.
   std::optional<std::pair<std::string, std::string>> menu_address(const std::string& id) {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     const auto found = entries_.find(id);
     if (found == entries_.end() || found->second.menu_path.empty()) return std::nullopt;
     return std::pair{found->second.bus, found->second.menu_path};
@@ -219,7 +219,7 @@ class Tray {
     std::string path;
     {
       monitor_.start();
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = entries_.find(id);
       if (found == entries_.end() || found->second.menu_path.empty()) return {};
       if (found->second.menu) return *found->second.menu;
@@ -236,7 +236,7 @@ class Tray {
     std::vector<MenuEntry> entries;
     if (reply && reply->body.size() == 2) entries = parse_menu(reply->body[1]).children;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = entries_.find(id);
       if (found != entries_.end()) found->second.menu = entries;
     }
@@ -272,7 +272,7 @@ class Tray {
         [this] {
           std::vector<std::string> keys;
           {
-            std::lock_guard lock(mutex_);
+            std::lock_guard _(mutex_);
             keys = order_;
           }
           return std::vector<std::pair<std::string, Value>>{
@@ -299,7 +299,7 @@ class Tray {
 
   void watcher_appeared(dbus::Connection* bus, const std::string& owner) {
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       watcher_present_ = true;
     }
     monitor_.wake();
@@ -337,7 +337,7 @@ class Tray {
     // Items re-register with whichever watcher comes next.
     std::vector<std::string> keys;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       watcher_present_ = false;
       keys = order_;
     }
@@ -353,7 +353,7 @@ class Tray {
   void add_item(const std::string& bus, const std::string& path) {
     const std::string key = bus + path;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       if (entries_.contains(key)) return;
       Entry entry;
       entry.bus = bus;
@@ -369,7 +369,7 @@ class Tray {
       if (signal.member.starts_with("New")) fetch(key);
     });
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = entries_.find(key);
       if (found != entries_.end()) {
         found->second.name_watch = watch;
@@ -383,7 +383,7 @@ class Tray {
   void remove_item(const std::string& key) {
     Entry entry;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = entries_.find(key);
       if (found == entries_.end()) return;
       entry = std::move(found->second);
@@ -402,7 +402,7 @@ class Tray {
     std::string bus;
     std::string path;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = entries_.find(key);
       if (found == entries_.end()) return;
       bus = found->second.bus;
@@ -448,7 +448,7 @@ class Tray {
       item.tooltip_body = tooltip->items[3].text;
     }
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = entries_.find(key);
       if (found == entries_.end()) return;
       const std::string menu = item.has_menu ? menu_path : "";

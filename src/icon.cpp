@@ -323,7 +323,7 @@ std::filesystem::path resolve_icon(std::string_view name, int size) {
   const std::string text(name);
   size = std::clamp(size, 1, 1024);
   static std::mutex mutex;
-  std::lock_guard lock(mutex);
+  std::lock_guard _(mutex);
   static std::unordered_map<std::string, std::filesystem::path> cache;
   const std::string key = text + ":" + std::to_string(size);
   if (const auto found = cache.find(key); found != cache.end()) return found->second;

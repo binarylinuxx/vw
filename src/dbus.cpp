@@ -562,7 +562,7 @@ std::string Message::signature() const {
 
 void Loop::post(Task task) {
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     tasks_.push_back(std::move(task));
   }
   wake_.notify_one();
@@ -571,7 +571,7 @@ void Loop::post(Task task) {
 std::uint64_t Loop::after(std::chrono::milliseconds delay, Task task) {
   std::uint64_t id = 0;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     id = next_timer_++;
     timers_.emplace(Clock::now() + delay, std::pair{id, std::move(task)});
   }
@@ -580,7 +580,7 @@ std::uint64_t Loop::after(std::chrono::milliseconds delay, Task task) {
 }
 
 void Loop::cancel(std::uint64_t timer) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard _(mutex_);
   for (auto it = timers_.begin(); it != timers_.end(); ++it)
     if (it->second.first == timer) {
       timers_.erase(it);
@@ -617,7 +617,7 @@ void Loop::run() {
 
 void Loop::quit() {
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     quit_ = true;
   }
   wake_.notify_one();
@@ -673,12 +673,12 @@ Connection::~Connection() {
 }
 
 bool Connection::connected() const {
-  std::lock_guard lock(mutex_);
+  std::lock_guard _(mutex_);
   return !closed_;
 }
 
 void Connection::write(Message& message) {
-  std::lock_guard lock(write_mutex_);
+  std::lock_guard _(write_mutex_);
   if (message.serial == 0) message.serial = next_serial_++;
   if (next_serial_ == 0) next_serial_ = 1;
   const std::vector<std::uint8_t> data = serialize(message);
@@ -690,12 +690,12 @@ std::optional<Message> Connection::call(Message message, int timeout_ms, std::st
   message.flags &= static_cast<std::uint8_t>(~Message::no_reply_expected);
   auto pending = std::make_shared<Pending>();
   {
-    std::lock_guard write_lock(write_mutex_);
+    std::lock_guard _(write_mutex_);
     message.serial = next_serial_++;
     if (next_serial_ == 0) next_serial_ = 1;
   }
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     if (closed_) {
       if (error != nullptr) *error = "D-Bus connection closed";
       return std::nullopt;
@@ -730,13 +730,13 @@ void Connection::call_async(Message message, int timeout_ms, Callback callback) 
   auto pending = std::make_shared<Pending>();
   pending->callback = std::move(callback);
   {
-    std::lock_guard write_lock(write_mutex_);
+    std::lock_guard _(write_mutex_);
     message.serial = next_serial_++;
     if (next_serial_ == 0) next_serial_ = 1;
   }
   const std::uint32_t serial = message.serial;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     if (closed_) {
       loop_.post([pending] { pending->callback(nullptr, "D-Bus connection closed"); });
       return;
@@ -746,7 +746,7 @@ void Connection::call_async(Message message, int timeout_ms, Callback callback) 
       if (!*alive) return;
       std::shared_ptr<Pending> expired;
       {
-        std::lock_guard timer_lock(mutex_);
+        std::lock_guard _(mutex_);
         const auto found = pending_.find(serial);
         if (found == pending_.end()) return;
         expired = found->second;
@@ -797,7 +797,7 @@ void Connection::fail_pending(const std::string& reason) {
   std::vector<std::shared_ptr<Pending>> callbacks;
   std::vector<std::function<void()>> closed;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     closed_ = true;
     for (auto& [serial, pending] : pending_) {
       if (pending->callback) {
@@ -822,7 +822,7 @@ void Connection::incoming(Message message) {
   if (message.type == Message::Type::reply || message.type == Message::Type::error) {
     std::shared_ptr<Pending> pending;
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       const auto found = pending_.find(message.reply_serial);
       if (found == pending_.end()) return;
       pending = found->second;
@@ -847,7 +847,7 @@ void Connection::incoming(Message message) {
   }
   if (message.type == Message::Type::signal) {
     if (message.sender == bus_name && message.member == "NameOwnerChanged" && message.body.size() == 3) {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       if (followed_.contains(message.body[0].text)) owners_[message.body[0].text] = message.body[2].text;
     }
     auto shared = std::make_shared<Message>(std::move(message));
@@ -886,7 +886,7 @@ bool Connection::matches(const Match& match, const Message& message) {
 void Connection::dispatch_signal(const Message& message) {
   std::vector<std::function<void(const Message&)>> handlers;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     for (const auto& [id, subscription] : subscriptions_)
       if (matches(subscription.match, message)) handlers.push_back(subscription.handler);
   }
@@ -921,7 +921,7 @@ void Connection::dispatch_call(const Message& message) {
   }
   std::vector<Exported> interfaces;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     const auto found = objects_.find(message.path);
     if (found != objects_.end()) interfaces = found->second;
   }
@@ -983,13 +983,13 @@ void Connection::remove_match(const std::string& rule) {
 
 void Connection::follow_owner(const std::string& name) {
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     if (followed_[name]++ > 0) return;
   }
   Match changes{bus_name, bus_name, "NameOwnerChanged", bus_path, name, {}};
   add_match(changes.rule());
   const auto owner = call_value(Message::method_call(bus_name, bus_path, bus_name, "GetNameOwner", {Value::string(name)}));
-  std::lock_guard lock(mutex_);
+  std::lock_guard _(mutex_);
   if (owner && !owners_.contains(name)) owners_[name] = owner->text;
 }
 
@@ -998,7 +998,7 @@ std::uint64_t Connection::subscribe(Match match, std::function<void(const Messag
   const std::string rule = match.rule();
   const std::string sender = match.sender;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     id = next_subscription_++;
     subscriptions_.emplace(id, Subscription{std::move(match), std::move(handler)});
   }
@@ -1010,7 +1010,7 @@ std::uint64_t Connection::subscribe(Match match, std::function<void(const Messag
 void Connection::unsubscribe(std::uint64_t id) {
   std::string rule;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     const auto found = subscriptions_.find(id);
     if (found == subscriptions_.end()) return;
     rule = found->second.match.rule();
@@ -1056,19 +1056,19 @@ void Connection::release_name(std::string_view name) {
 }
 
 void Connection::export_object(std::string path, Exported object) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard _(mutex_);
   objects_[std::move(path)].push_back(std::move(object));
 }
 
 void Connection::unexport_object(const std::string& path) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard _(mutex_);
   objects_.erase(path);
 }
 
 void Connection::on_closed(std::function<void()> handler) {
   bool already = false;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     already = closed_;
     if (!already) closed_handlers_.push_back(handler);
   }
@@ -1105,7 +1105,7 @@ void Monitor::start() {
 }
 
 Connection* Monitor::connection() {
-  std::lock_guard lock(mutex_);
+  std::lock_guard _(mutex_);
   return connection_.get();
 }
 
@@ -1118,8 +1118,7 @@ bool Monitor::drain() {
 
 void Monitor::wake() {
   const std::uint64_t one = 1;
-  const auto result = write(event_, &one, sizeof(one));
-  (void)result;
+  const auto _ = write(event_, &one, sizeof(one));
 }
 
 void Monitor::invoke(std::function<void()> task) {
@@ -1149,12 +1148,12 @@ void Monitor::run() {
   }
   Connection* bus = connection.get();
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     connection_ = std::move(connection);
   }
   if (bus == nullptr) {
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       ready_ = true;
     }
     ready_condition_.notify_all();
@@ -1171,7 +1170,7 @@ void Monitor::run() {
     if (setup_) setup_(bus);
     refresh_(bus);
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       ready_ = true;
     }
     ready_condition_.notify_all();

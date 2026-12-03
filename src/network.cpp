@@ -94,7 +94,7 @@ class Service {
 
   Snapshot snapshot() {
     monitor_.start();
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     return snapshot_;
   }
   dbus::Monitor& monitor() {
@@ -110,7 +110,7 @@ class Service {
     const Value* manager = manager_value ? &*manager_value : nullptr;
     status.available = manager != nullptr;
     if (!status.available) {
-      std::lock_guard lock(mutex_);
+      std::lock_guard _(mutex_);
       snapshot_ = std::move(next);
       return;
     }
@@ -191,7 +191,7 @@ class Service {
       if (a.active != b.active) return a.active;
       return a.strength > b.strength;
     });
-    std::lock_guard lock(mutex_);
+    std::lock_guard _(mutex_);
     snapshot_ = std::move(next);
   }
 
