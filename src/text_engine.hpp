@@ -14,6 +14,7 @@ namespace vw::detail {
 
 enum class TextAlign : std::uint8_t { start, center, end };
 enum class TextEllipsize : std::uint8_t { none, start, middle, end };
+enum class TextClusters : std::uint8_t { extended, legacy };
 using TextDirection = bidi::Direction;
 
 struct FontSpec {
@@ -29,6 +30,8 @@ struct LayoutOptions {
   TextAlign align = TextAlign::start;
   TextEllipsize ellipsize = TextEllipsize::end;
   TextDirection direction = TextDirection::automatic;
+  TextClusters clusters = TextClusters::extended;
+  bool cluster_fonts = false;
 };
 
 struct ShapedGlyph {
@@ -96,5 +99,7 @@ std::vector<std::pair<std::size_t, float>> caret_positions(const TextLayout& lay
                                                            std::string_view text);
 
 bool contains_color_glyph(std::string_view text);
+
+std::vector<std::size_t> grapheme_offsets(std::string_view text);
 
 }  // namespace vw::detail

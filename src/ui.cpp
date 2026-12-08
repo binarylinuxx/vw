@@ -398,7 +398,7 @@ Widget Ui::text(const TextProps& props) {
   style.raster_visible = style.visible;
   const std::size_t begin = scene_.rectangles.size();
   const TextOptions options{props.max_width, props.max_lines, props.align, props.ellipsize, props.pixel_snap,
-                            props.direction};
+                            props.direction, props.clusters, props.cluster_fonts};
   const auto [width, height] =
       add_text(scene_, props.text, props.font, props.size, props.weight, style, options);
   return push(begin, width, height, style, props.input);

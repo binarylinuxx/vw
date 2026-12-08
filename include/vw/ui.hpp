@@ -185,6 +185,9 @@ struct TextProps {
   std::string align = "start";      // start, center, end
   std::string ellipsize = "end";    // none, start, middle, end
   std::string direction = "auto";   // auto, ltr, rtl
+  std::string clusters = "extended";  // extended, legacy
+  // true: font fallback also splits at `clusters`; false: always at extended clusters.
+  bool cluster_fonts = false;
   // false for text that moves slowly (marquees, tickers): it is rasterized
   // at quarter-pixel offsets, so it glides instead of stepping a pixel at a
   // time, and stays as sharp as snapped text.

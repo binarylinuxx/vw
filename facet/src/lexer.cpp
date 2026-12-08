@@ -106,9 +106,30 @@ std::vector<Lexeme> lex(const std::string& source) {
           const Location body = location;
           const std::size_t begin = at;
           int depth = 1;
+          const auto token_before = [&] {
+            std::size_t first = at;
+            while (first > begin && (identifier_part(source[first - 1]) || source[first - 1] == '\'' ||
+                                     source[first - 1] == '.'))
+              --first;
+            return std::string_view(source).substr(first, at - first);
+          };
           while (at < source.size()) {
             const char next = peek();
-            if (next == '/' && peek(1) == '/') {
+            const std::string_view before = next == '"' || next == '\'' ? token_before() : std::string_view{};
+            if (next == '\'' && !before.empty() && std::isdigit(static_cast<unsigned char>(before.front())) != 0) {
+              advance();
+            } else if (next == '"' && (before == "R" || before == "LR" || before == "uR" || before == "UR" ||
+                                       before == "u8R")) {
+              advance();
+              std::string closing = ")";
+              while (at < source.size() && peek() != '(' && peek() != '\n') {
+                closing += peek();
+                advance();
+              }
+              closing += '"';
+              while (at < source.size() && source.compare(at, closing.size(), closing) != 0) advance();
+              for (std::size_t index = 0; index < closing.size() && at < source.size(); ++index) advance();
+            } else if (next == '/' && peek(1) == '/') {
               while (at < source.size() && peek() != '\n') advance();
             } else if (next == '/' && peek(1) == '*') {
               advance();
@@ -155,6 +176,7 @@ std::vector<Lexeme> lex(const std::string& source) {
         if (at >= source.size() || peek() == '\n') throw Error(start, "this string never ends");
         if (peek() == '\\') {
           advance();
+          if (at >= source.size() || peek() == '\n') throw Error(start, "this string never ends");
           switch (peek()) {
             case 'n': text += '\n'; break;
             case 't': text += '\t'; break;

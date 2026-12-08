@@ -5,6 +5,7 @@
 #include "vw/facet_runtime.hpp"
 
 #include <vw/facet.hpp>
+#include <vw/text.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -243,17 +244,6 @@ Value screen_value() {
                        {"scale", screen.scale}, {"refresh", screen.refresh}};
 }
 
-std::optional<vw::Color> parse_color(std::string_view text) {
-  if (text == "transparent") return vw::rgba(0x00000000);
-  if ((text.size() != 7 && text.size() != 9) || text.front() != '#') return std::nullopt;
-  std::uint32_t value = 0;
-  const auto digits = text.substr(1);
-  if (const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value, 16);
-      !parsed || parsed.ptr != digits.data() + digits.size())
-    return std::nullopt;
-  return text.size() == 7 ? vw::rgb(value) : vw::rgba(value);
-}
-
 std::string event_key(const Program& program, Location at, const std::vector<std::string>& keys) {
   std::string result = std::format("{}:{}:{}", program.name, at.line, at.column);
   for (const auto& key : keys) result += '|' + key;
@@ -313,6 +303,9 @@ struct Evaluator {
         return box_value(box.x, box.y, box.width, box.height, box.built);
       }
     }
+    if (expr.text.find('-') != std::string::npos)
+      error(expr.at, std::format("'{}' is a dashed name, which only enum values have; write a - b, with spaces, "
+                                 "to subtract", expr.text));
     error(expr.at, std::format("'{}' is not defined here", expr.text));
   }
 
@@ -335,7 +328,7 @@ struct Evaluator {
         const Value target = evaluate(*expr.operands[0], scope);
         if (expr.text == "length") {
           if (target.is_list()) return Value(target.list().size());
-          if (target.is_text()) return Value(target.text().size());
+          if (target.is_text()) return Value(vw::grapheme_offsets(target.text()).size() - 1);
         }
         if (!target.is_object()) error(expr.at, std::format("'.{}' of {}", expr.text, target.kind()));
         const auto& fields = target.object();
@@ -349,11 +342,13 @@ struct Evaluator {
         return at(expr.at, [&]() -> Value {
           if (target.is_object()) return target[index.to_string()];
           const double position = index.number();
-          const auto size = target.is_text() ? target.text().size() : target.list().size();
+          std::vector<std::size_t> offsets;
+          if (target.is_text()) offsets = vw::grapheme_offsets(target.text());
+          const auto size = target.is_text() ? offsets.size() - 1 : target.list().size();
           if (position < 0 || position >= static_cast<double>(size) || std::floor(position) != position)
             throw std::runtime_error(std::format("index {} is outside 0..{}", position, size));
           const auto offset = static_cast<std::size_t>(position);
-          if (target.is_text()) return Value(target.text().substr(offset, 1));
+          if (target.is_text()) return Value(target.text().substr(offsets[offset], offsets[offset + 1] - offsets[offset]));
           return target.list()[offset];
         });
       }
@@ -1258,7 +1253,11 @@ class Builder {
           const Named<vw::SurfaceProps> declared(props);
           declare(node, scope, declared.x, declared.y, declared.width, declared.height, values);
         }
-        spaces_.push_back({props.width, props.height});
+        const auto extent = [](const std::optional<float>& given, bool horizontal) -> std::optional<float> {
+          if (!given) return std::nullopt;
+          return surface_extent(*given, horizontal);
+        };
+        spaces_.push_back({extent(props.width, true), extent(props.height, false)});
         const auto children = block(ui, node.children, scope);
         spaces_.pop_back();
         (void)group(ui, children);
@@ -1281,7 +1280,7 @@ class Builder {
       case Kind::text: return simple<vw::TextProps>(ui, *spec, node, scope, main, [&](const vw::TextProps& p) { return ui.text(p); });
       case Kind::image: return simple<vw::ImageProps>(ui, *spec, node, scope, main, [&](const vw::ImageProps& p) { return image(ui, p); });
       case Kind::text_field:
-        return simple<vw::TextFieldProps>(ui, *spec, node, scope, main, [&](const vw::TextFieldProps& p) { return ui.text_field(p); });
+        return control<vw::TextFieldProps>(ui, *spec, node, scope, main, [&](const vw::TextFieldProps& p) { return ui.text_field(p); });
       case Kind::toggle: return control<ToggleProps>(ui, *spec, node, scope, main, [&](const ToggleProps& p) { return toggle(ui, p); });
       case Kind::slider: return control<SliderProps>(ui, *spec, node, scope, main, [&](const SliderProps& p) { return slider(ui, p); });
       case Kind::dropdown: return control<DropdownProps>(ui, *spec, node, scope, main, [&](const DropdownProps& p) { return dropdown(ui, p); });

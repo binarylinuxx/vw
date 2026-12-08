@@ -538,6 +538,8 @@ int add_text(lua_State* lua) {
   props.align = string_field(lua, 1, "align", props.align);
   props.ellipsize = string_field(lua, 1, "ellipsize", props.ellipsize);
   props.direction = string_field(lua, 1, "direction", props.direction);
+  props.clusters = string_field(lua, 1, "clusters", props.clusters);
+  props.cluster_fonts = boolean_field(lua, 1, "cluster_fonts", false);
   props.pixel_snap = boolean_field(lua, 1, "pixel_snap", true);
   props.radius = number_field(lua, 1, "radius", 0.0F);
   props.place = placement(lua, 1);

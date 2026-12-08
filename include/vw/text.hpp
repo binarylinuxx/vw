@@ -16,6 +16,8 @@ struct TextOptions {
   std::string_view ellipsize = "end";
   bool pixel_snap = true;
   std::string_view direction = "auto";
+  std::string_view clusters = "extended";
+  bool cluster_fonts = false;
 };
 
 struct CaretStop {
@@ -27,6 +29,10 @@ struct CaretStop {
 // including the end of the text, laid out exactly as add_text draws it.
 std::vector<CaretStop> caret_stops(std::string_view text, std::string_view font, float size,
                                    int weight, std::string_view direction = "auto");
+
+// Byte offsets where each user-perceived character (extended grapheme
+// cluster) of UTF-8 text starts, then text.size().
+std::vector<std::size_t> grapheme_offsets(std::string_view text);
 
 std::pair<float, float> add_text(Scene& scene, std::string_view text,
                                  std::string_view font, float size, int weight,

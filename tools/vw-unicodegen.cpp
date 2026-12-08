@@ -36,6 +36,12 @@ const std::vector<std::string> line_break_names = {
     "SY", "AI", "AK", "AL", "AP", "AS", "CJ", "EB", "EM", "H2", "H3", "HL", "ID", "JL",
     "JV", "JT", "RI", "SA", "SG", "VF", "VI"};
 
+const std::vector<std::string> grapheme_break_names = {
+    "Other", "CR", "LF", "Control", "Extend", "ZWJ", "RI", "Prepend", "SpacingMark",
+    "L", "V", "T", "LV", "LVT"};
+
+const std::vector<std::string> indic_conjunct_break_names = {"None", "Linker", "Consonant", "Extend"};
+
 struct Entry {
   std::uint32_t first = 0;
   std::uint32_t last = 0;
@@ -47,6 +53,18 @@ std::string trim(std::string_view text) {
   while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r'))
     text.remove_suffix(1);
   return std::string(text);
+}
+
+std::vector<std::string> fields_of(std::string_view line) {
+  std::vector<std::string> fields;
+  std::string_view rest = line.substr(0, line.find('#'));
+  while (true) {
+    const std::size_t semicolon = rest.find(';');
+    fields.push_back(trim(rest.substr(0, semicolon)));
+    if (semicolon == std::string_view::npos) break;
+    rest.remove_prefix(semicolon + 1);
+  }
+  return fields;
 }
 
 std::optional<Entry> parse(std::string_view line) {
@@ -154,14 +172,45 @@ int main(int argc, char** argv) try {
     east_asian[c] = text[c] == "F" || text[c] == "W" || text[c] == "H";
 
   std::vector<std::uint8_t> pictographic(code_space);
+  std::vector<std::uint8_t> emoji_presentation(code_space);
   {
     std::ifstream input(root / "emoji/emoji-data.txt");
     if (!input) throw std::runtime_error("cannot read emoji/emoji-data.txt");
     for (std::string line; std::getline(input, line);) {
       if (line.empty() || line.front() == '#') continue;
       const auto entry = parse(line);
-      if (!entry || entry->value != "Extended_Pictographic") continue;
-      for (std::uint32_t c = entry->first; c <= entry->last; ++c) pictographic[c] = 1;
+      if (!entry) continue;
+      auto* target = entry->value == "Extended_Pictographic" ? &pictographic
+                   : entry->value == "Emoji_Presentation"    ? &emoji_presentation
+                                                             : nullptr;
+      if (target == nullptr) continue;
+      for (std::uint32_t c = entry->first; c <= entry->last; ++c) (*target)[c] = 1;
+    }
+  }
+
+  std::fill(text.begin(), text.end(), std::string());
+  read_property(root / "auxiliary/GraphemeBreakProperty.txt", text);
+  std::vector<std::uint8_t> grapheme_break(code_space);
+  for (std::uint32_t c = 0; c < code_space; ++c) {
+    std::string name = text[c].empty() ? "Other" : text[c];
+    if (name == "Regional_Indicator") name = "RI";
+    grapheme_break[c] = static_cast<std::uint8_t>(index_of(grapheme_break_names, name, "Grapheme_Cluster_Break"));
+  }
+
+  std::vector<std::uint8_t> indic_conjunct_break(code_space);
+  {
+    std::ifstream input(root / "DerivedCoreProperties.txt");
+    if (!input) throw std::runtime_error("cannot read DerivedCoreProperties.txt");
+    for (std::string line; std::getline(input, line);) {
+      if (line.empty() || line.front() == '#') continue;
+      const auto entry = parse(line);
+      if (!entry || entry->value != "InCB") continue;
+      const auto fields = fields_of(line);
+      if (fields.size() < 3) continue;
+      const auto value = static_cast<std::uint8_t>(
+          index_of(indic_conjunct_break_names, fields[2], "Indic_Conjunct_Break"));
+      for (std::uint32_t c = entry->first; c <= entry->last && c < code_space; ++c)
+        indic_conjunct_break[c] = value;
     }
   }
 
@@ -172,14 +221,7 @@ int main(int argc, char** argv) try {
     if (!input) throw std::runtime_error("cannot read BidiBrackets.txt");
     for (std::string line; std::getline(input, line);) {
       if (line.empty() || line.front() == '#') continue;
-      std::vector<std::string> fields;
-      std::string_view rest = std::string_view(line).substr(0, line.find('#'));
-      while (true) {
-        const std::size_t semicolon = rest.find(';');
-        fields.push_back(trim(rest.substr(0, semicolon)));
-        if (semicolon == std::string_view::npos) break;
-        rest.remove_prefix(semicolon + 1);
-      }
+      const auto fields = fields_of(line);
       if (fields.size() < 3) continue;
       brackets.push_back({static_cast<std::uint32_t>(std::stoul(fields[0], nullptr, 16)),
                           static_cast<std::uint32_t>(std::stoul(fields[1], nullptr, 16)),
@@ -201,6 +243,10 @@ int main(int argc, char** argv) try {
   std::println();
   emit_enum("LineBreak", line_break_names);
   std::println();
+  emit_enum("GraphemeBreak", grapheme_break_names);
+  std::println();
+  emit_enum("IndicConjunctBreak", indic_conjunct_break_names);
+  std::println();
   std::println("struct Range {{");
   std::println("  char32_t first;");
   std::println("  std::uint8_t value;");
@@ -213,6 +259,12 @@ int main(int argc, char** argv) try {
   emit_ranges("east_asian_ranges", east_asian);
   std::println();
   emit_ranges("pictographic_ranges", pictographic);
+  std::println();
+  emit_ranges("emoji_presentation_ranges", emoji_presentation);
+  std::println();
+  emit_ranges("grapheme_break_ranges", grapheme_break);
+  std::println();
+  emit_ranges("indic_conjunct_break_ranges", indic_conjunct_break);
   std::println();
   std::println("struct Bracket {{");
   std::println("  char32_t code;");
@@ -243,6 +295,16 @@ constexpr bool east_asian(char32_t c) {{
 }}
 constexpr bool extended_pictographic(char32_t c) {{
   return c < 0x110000 && lookup(pictographic_ranges, c) != 0;
+}}
+constexpr bool emoji_presentation(char32_t c) {{
+  return c < 0x110000 && lookup(emoji_presentation_ranges, c) != 0;
+}}
+constexpr GraphemeBreak grapheme_break(char32_t c) {{
+  return c < 0x110000 ? static_cast<GraphemeBreak>(lookup(grapheme_break_ranges, c)) : GraphemeBreak::Other;
+}}
+constexpr IndicConjunctBreak indic_conjunct_break(char32_t c) {{
+  return c < 0x110000 ? static_cast<IndicConjunctBreak>(lookup(indic_conjunct_break_ranges, c))
+                      : IndicConjunctBreak::None;
 }}
 constexpr const Bracket* bracket(char32_t c) {{
   const auto found = std::lower_bound(std::begin(brackets), std::end(brackets), c,

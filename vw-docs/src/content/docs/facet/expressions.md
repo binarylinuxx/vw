@@ -8,12 +8,13 @@ description: Values, colors, enum names, operators, conditionals, lambdas and th
 | Write | Means |
 | --- | --- |
 | `12`, `0.5`, `"text"`, `true`, `null` | numbers, text, booleans, `std::nullopt` |
-| `"#20272c"`, `"#a7cbe7f0"`, `"transparent"` | colors; a C++ `vw::Color` in scope works too (`color: accent`) |
+| `"#20272c"`, `"#a7cbe7f0"`, `"transparent"` | colors; a C++ `vw::Color` in scope works too (`color: accent`); so does text holding a color (`let accent = "#a7cbe7"`) |
 | `bold`, `space-between`, `contain`, `overlay` | enum names, checked against the property |
 | `"100%"` | a [relative size](/facet/layout/#relative-sizes) |
 | `[a, b, c]` | a list |
 | `state.items`, `items[0]`, `format_bytes(n)` | members, indexing and calls: plain C++ |
-| `items.length` | the size of a list |
+| `items.length` | the size of a list, or the characters of text (`"привет".length` is 6, an emoji is 1); signed, so `items.length - 1` on an empty list is -1 |
+| `title[0]` | on text, its first character as text (a whole emoji or letter with accents) |
 | `screen.width`, `screen.height`, `screen.name` | the monitor being drawn on (also `x`, `y`, `scale`, `refresh` in Hz); with [`App::per_output`](/guides/shells/#one-bar-per-monitor), each bar's own; in `Surface(output: "DP-1")`, that monitor |
 
 ## Operators

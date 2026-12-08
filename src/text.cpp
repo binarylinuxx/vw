@@ -24,6 +24,7 @@ constexpr std::size_t max_cache_bytes = 32 * 1024 * 1024;
 constexpr float text_scale = 1.0F;
 
 using detail::TextAlign;
+using detail::TextClusters;
 using detail::TextEllipsize;
 using detail::TextDirection;
 using detail::contains_color_glyph;
@@ -55,6 +56,8 @@ struct TextKey {
   TextAlign align = TextAlign::start;
   TextEllipsize ellipsize = TextEllipsize::end;
   TextDirection direction = TextDirection::automatic;
+  TextClusters clusters = TextClusters::extended;
+  bool cluster_fonts = false;
   // Drawn this many quarter pixels right and down, on a bitmap one pixel
   // larger each way (padded), for text placed between pixels.
   std::uint8_t shift_x = 0;
@@ -81,6 +84,7 @@ struct TextKeyHash {
     hash_combine(seed, static_cast<std::size_t>(key.align));
     hash_combine(seed, static_cast<std::size_t>(key.ellipsize));
     hash_combine(seed, static_cast<std::size_t>(key.direction));
+    hash_combine(seed, static_cast<std::size_t>(key.clusters) | (static_cast<std::size_t>(key.cluster_fonts) << 8U));
     hash_combine(seed, static_cast<std::size_t>(key.shift_x) | (static_cast<std::size_t>(key.shift_y) << 8U) |
                            (static_cast<std::size_t>(key.padded) << 16U));
     return seed;
@@ -124,6 +128,12 @@ TextEllipsize parse_ellipsize(std::string_view value) {
   if (value == "middle") return TextEllipsize::middle;
   if (value == "end") return TextEllipsize::end;
   throw std::invalid_argument("text ellipsize must be none, start, middle, or end");
+}
+
+TextClusters parse_clusters(std::string_view value) {
+  if (value == "extended") return TextClusters::extended;
+  if (value == "legacy") return TextClusters::legacy;
+  throw std::invalid_argument("text clusters must be extended or legacy");
 }
 
 class TextRenderer {
@@ -176,6 +186,8 @@ class TextRenderer {
     options.align = key.align;
     options.ellipsize = key.ellipsize;
     options.direction = key.direction;
+    options.clusters = key.clusters;
+    options.cluster_fonts = key.cluster_fonts;
     return detail::layout_text(key.text, font, options);
   }
 
@@ -289,6 +301,8 @@ Pixels shifted_text(const ShiftedText& text, int quarter_x, int quarter_y) {
   return crop(*text_renderer().render(key, text.size, text.max_width, text.color), text.clip_x, text.clip_y);
 }
 
+std::vector<std::size_t> grapheme_offsets(std::string_view text) { return detail::grapheme_offsets(text); }
+
 std::vector<CaretStop> caret_stops(std::string_view text, std::string_view font, float size,
                                    int weight, std::string_view direction) {
   if (!std::isfinite(size) || size <= 0.0F)
@@ -326,6 +340,8 @@ std::pair<float, float> add_text(Scene& scene, std::string_view text,
   key.align = parse_align(options.align);
   key.ellipsize = parse_ellipsize(options.ellipsize);
   key.direction = parse_direction(options.direction);
+  key.clusters = parse_clusters(options.clusters);
+  key.cluster_fonts = options.cluster_fonts;
   key.padded = !options.pixel_snap;
 
   const auto bitmap = text_renderer().render(

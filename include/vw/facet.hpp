@@ -3,10 +3,12 @@
 // What facetc's generated C++ leans on. Small on purpose: everything else is
 // plain vw.
 
+#include <vw/text.hpp>
 #include <vw/vw.hpp>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <format>
 #include <functional>
@@ -14,6 +16,7 @@
 #include <span>
 #include <unordered_map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -36,6 +39,61 @@ template <class A, class B>
 auto add(const A& left, const B& right) {
   if constexpr (text_like<A> || text_like<B>) return to_string(left) + to_string(right);
   else return left + right;
+}
+
+// .length: user-perceived characters of text, the size of anything else.
+// Signed, so `items.length - 1` on an empty list is -1, not a wrapped size.
+template <class T>
+auto length(const T& value) {
+  if constexpr (text_like<T>)
+    return static_cast<std::ptrdiff_t>(vw::grapheme_offsets(std::string_view(value)).size() - 1);
+  else if constexpr (requires { std::size(value); }) return static_cast<std::ptrdiff_t>(std::size(value));
+  else return value.length;
+}
+
+// text[i]: its i-th user-perceived character; anything else indexes as in C++.
+template <class T, class I>
+decltype(auto) at(T&& target, const I& index) {
+  if constexpr (text_like<std::remove_cvref_t<T>>) {
+    const std::string_view text(target);
+    const auto offsets = vw::grapheme_offsets(text);
+    const std::size_t count = offsets.size() - 1;
+    bool inside = true;
+    if constexpr (std::is_floating_point_v<I>) inside = index >= 0 && index < static_cast<I>(count) && index == std::floor(index);
+    else if constexpr (std::is_signed_v<I>) inside = index >= 0 && static_cast<std::size_t>(index) < count;
+    else inside = static_cast<std::size_t>(index) < count;
+    if (!inside) throw std::out_of_range(std::format("index {} is outside 0..{}", index, count));
+    const auto position = static_cast<std::size_t>(index);
+    return std::string(text.substr(offsets[position], offsets[position + 1] - offsets[position]));
+  } else {
+    return std::forward<T>(target)[index];
+  }
+}
+
+// "#rrggbb", "#rrggbbaa" or "transparent".
+inline std::optional<vw::Color> parse_color(std::string_view text) {
+  if (text == "transparent") return vw::rgba(0x00000000);
+  if ((text.size() != 7 && text.size() != 9) || text.front() != '#') return std::nullopt;
+  std::uint32_t value = 0;
+  const auto digits = text.substr(1);
+  if (const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value, 16);
+      parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+    return std::nullopt;
+  return text.size() == 7 ? vw::rgb(value) : vw::rgba(value);
+}
+
+// A color property given a value: a vw::Color, or text such as "#a7cbe7".
+inline vw::Color color(const vw::Color& value) { return value; }
+inline vw::Color color(std::string_view text) {
+  if (const auto parsed = parse_color(text)) return *parsed;
+  throw std::invalid_argument(std::format("'{}' is not a color: use \"#rrggbb\", \"#rrggbbaa\" or \"transparent\"", text));
+}
+
+// count: and other sizes from arithmetic: below zero (or NaN) is 0.
+template <class T>
+std::size_t size_of(const T& value) {
+  if constexpr (std::is_unsigned_v<T>) return static_cast<std::size_t>(value);
+  else return value > T{} ? static_cast<std::size_t>(value) : 0;
 }
 
 // vw layouts need a child, and vw rejects empty geometry: an empty for or
@@ -64,6 +122,17 @@ inline Screen screen() {
   return {output.name, output.description, static_cast<float>(output.x), static_cast<float>(output.y),
           static_cast<float>(output.width), static_cast<float>(output.height), static_cast<float>(output.scale),
           static_cast<float>(output.refresh) / 1000.0F};
+}
+
+// A Surface's width or height as the space inside it: 0 fills the output, so
+// it is the size the compositor configured, or the output's until then.
+inline float surface_extent(float given, bool horizontal) {
+  if (given != 0.0F) return given;
+  const vw::Size size = vw::surface_size();
+  if (const std::uint32_t configured = horizontal ? size.width : size.height; configured != 0)
+    return static_cast<float>(configured);
+  const vw::Output output = vw::current_output();
+  return static_cast<float>(horizontal ? output.width : output.height);
 }
 
 // What `id: name` names: the element's box as plain numbers, and its props.
@@ -98,10 +167,8 @@ struct Named {
     if constexpr (requires { props.place.x; }) x = number(props.place.x);
     if constexpr (requires { props.place.y; }) y = number(props.place.y);
     if constexpr (std::is_same_v<Props, vw::SurfaceProps>) {
-      // 0 fills the output along that axis.
-      const vw::Output output = vw::current_output();
-      if (props.width && *props.width == 0) width = static_cast<float>(output.width);
-      if (props.height && *props.height == 0) height = static_cast<float>(output.height);
+      if (props.width) width = surface_extent(*props.width, true);
+      if (props.height) height = surface_extent(*props.height, false);
     }
   }
 };

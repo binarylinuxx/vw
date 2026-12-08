@@ -55,6 +55,8 @@ Two stops along an axis is what rectangles do; for angles, more stops or radial 
 | `align` | `start`, `center`, `end` |
 | `ellipsize` | `none`, `start`, `middle`, `end` |
 | `direction` | `auto` (from the first strong letter), `ltr`, `rtl` |
+| `clusters` | `extended` (Unicode default: marks, conjuncts and emoji stay whole), `legacy` (spacing marks, prepended letters and Indic conjuncts may be split) |
+| `cluster_fonts` | `false` (default): font fallback keeps extended clusters whole; `true`: it splits at `clusters` too |
 
 The returned widget has the text's logical size, ready for centring with `ui.move`.
 

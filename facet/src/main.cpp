@@ -33,7 +33,13 @@ void report(const std::string& path, const std::string& source, const facet::Err
   std::string text;
   for (int line = 1; std::getline(lines, text); ++line) {
     if (line != error.at.line) continue;
-    std::cerr << "  " << text << "\n  " << std::string(static_cast<std::size_t>(error.at.column - 1), ' ') << "^\n";
+    std::string pad;
+    for (std::size_t index = 0; index < text.size() && index + 1 < static_cast<std::size_t>(error.at.column); ++index) {
+      const auto byte = static_cast<unsigned char>(text[index]);
+      if (byte == '\t') pad += '\t';
+      else if ((byte & 0xC0U) != 0x80U) pad += ' ';
+    }
+    std::cerr << "  " << text << "\n  " << pad << "^\n";
     break;
   }
 }
@@ -54,12 +60,12 @@ int main(int argc, char** argv) {
       const std::string path = argv[++index];
       const std::string header = argv[++index];
       if (path.empty() || header.empty() || header.find_first_of("\r\n\"") != std::string::npos) {
-        std::cerr << "invalid module header\\n";
+        std::cerr << "invalid module header\n";
         return EXIT_FAILURE;
       }
       for (const auto& [registered, previous] : module_headers) {
         if (registered == path && previous != header) {
-          std::cerr << "conflicting module headers for " << path << "\\n";
+          std::cerr << "conflicting module headers for " << path << "\n";
           return EXIT_FAILURE;
         }
       }

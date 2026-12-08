@@ -90,25 +90,61 @@ bool is_hard_break(char32_t c) {
   return c == 0x0B || c == 0x0C || c == 0x85 || c == 0x2028 || c == 0x2029 || c == '\n' || c == '\r';
 }
 
-bool is_mark(char32_t c) {
-  const auto category = hb_unicode_general_category(hb_unicode_funcs_get_default(), c);
-  return category == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK ||
-         category == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
-         category == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK;
-}
+std::vector<bool> cluster_boundaries(const std::vector<char32_t>& values,
+                                     TextClusters mode = TextClusters::extended) {
+  using unicode::GraphemeBreak;
+  using unicode::IndicConjunctBreak;
+  const std::size_t n = values.size();
+  const bool extended = mode == TextClusters::extended;
+  std::vector<bool> result(n + 1, true);
+  if (n == 0) return result;
 
-bool extends(char32_t c) {
-  return c == 0x200D || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xE0100 && c <= 0xE01EF) ||
-         (c >= 0x1F3FB && c <= 0x1F3FF) || (c >= 0xE0020 && c <= 0xE007F) || c == 0x20E3 ||
-         is_mark(c);
-}
+  bool emoji = false;
+  bool emoji_zwj = false;
+  bool conjunct = false;
+  bool linked = false;
+  std::size_t regional = 0;
+  const auto advance = [&](char32_t c, GraphemeBreak g) {
+    const IndicConjunctBreak k = unicode::indic_conjunct_break(c);
+    emoji_zwj = g == GraphemeBreak::ZWJ && emoji;
+    emoji = unicode::extended_pictographic(c) || (g == GraphemeBreak::Extend && emoji);
+    const bool joins = k == IndicConjunctBreak::Extend || k == IndicConjunctBreak::Linker;
+    linked = (k == IndicConjunctBreak::Linker && conjunct) || (k == IndicConjunctBreak::Extend && linked);
+    conjunct = k == IndicConjunctBreak::Consonant || (joins && conjunct);
+    regional = g == GraphemeBreak::RI ? regional + 1 : 0;
+  };
+  const auto control = [](GraphemeBreak g) {
+    return g == GraphemeBreak::Control || g == GraphemeBreak::CR || g == GraphemeBreak::LF;
+  };
 
-bool emoji_presentation(char32_t c) {
-  return (c >= 0x1F300 && c <= 0x1FAFF) || (c >= 0x1F000 && c <= 0x1F2FF);
-}
-
-bool cluster_boundary(const std::vector<char32_t>& values, std::size_t i) {
-  return i == 0 || i >= values.size() || !(extends(values[i]) || values[i - 1] == 0x200D);
+  GraphemeBreak previous = unicode::grapheme_break(values[0]);
+  advance(values[0], previous);
+  for (std::size_t i = 1; i < n; ++i) {
+    const char32_t c = values[i];
+    const GraphemeBreak g = unicode::grapheme_break(c);
+    bool boundary = true;
+    if (previous == GraphemeBreak::CR && g == GraphemeBreak::LF) boundary = false;
+    else if (control(previous) || control(g)) boundary = true;
+    else if (previous == GraphemeBreak::L &&
+             (g == GraphemeBreak::L || g == GraphemeBreak::V || g == GraphemeBreak::LV || g == GraphemeBreak::LVT))
+      boundary = false;
+    else if ((previous == GraphemeBreak::LV || previous == GraphemeBreak::V) &&
+             (g == GraphemeBreak::V || g == GraphemeBreak::T))
+      boundary = false;
+    else if ((previous == GraphemeBreak::LVT || previous == GraphemeBreak::T) && g == GraphemeBreak::T)
+      boundary = false;
+    else if (g == GraphemeBreak::Extend || g == GraphemeBreak::ZWJ) boundary = false;
+    else if (extended && g == GraphemeBreak::SpacingMark) boundary = false;
+    else if (extended && previous == GraphemeBreak::Prepend) boundary = false;
+    else if (extended && linked && unicode::indic_conjunct_break(c) == IndicConjunctBreak::Consonant)
+      boundary = false;
+    else if (emoji_zwj && unicode::extended_pictographic(c)) boundary = false;
+    else if (previous == GraphemeBreak::RI && g == GraphemeBreak::RI) boundary = regional % 2 == 0;
+    result[i] = boundary;
+    advance(c, g);
+    previous = g;
+  }
+  return result;
 }
 
 struct FontInstance {
@@ -908,19 +944,20 @@ class Engine {
   };
 
   std::vector<Run> itemize(std::string_view text, const std::vector<Codepoint>& points,
-                           const std::vector<std::uint8_t>& levels, FontList& fonts) {
+                           const std::vector<std::uint8_t>& levels, FontList& fonts, TextClusters grouping) {
     std::vector<Run> runs;
     hb_unicode_funcs_t* unicode = hb_unicode_funcs_get_default();
+    const auto clusters = cluster_boundaries(values_of(points), grouping);
     for (std::size_t i = 0; i < points.size(); ++i) {
       const char32_t c = points[i].value;
       const std::size_t end = i + 1 < points.size() ? points[i + 1].offset : text.size();
-      if (!runs.empty() && (extends(c) || points[i - 1].value == 0x200D)) {
+      if (!runs.empty() && !clusters[i]) {
         runs.back().end = end;
         continue;
       }
       const bool emoji_selector = i + 1 < points.size() && points[i + 1].value == 0xFE0F;
       const bool text_selector = i + 1 < points.size() && points[i + 1].value == 0xFE0E;
-      const bool want_color = !text_selector && (emoji_selector || emoji_presentation(c));
+      const bool want_color = !text_selector && (emoji_selector || unicode::emoji_presentation(c));
       const hb_script_t script = hb_unicode_script(unicode, c);
       const bool neutral = script == HB_SCRIPT_COMMON || script == HB_SCRIPT_INHERITED ||
                            script == HB_SCRIPT_UNKNOWN;
@@ -941,9 +978,10 @@ class Engine {
   }
 
   std::vector<ShapedRun> shape(std::string_view text, const std::vector<Codepoint>& points,
-                               const std::vector<std::uint8_t>& levels, FontList& fonts, float size) {
+                               const std::vector<std::uint8_t>& levels, FontList& fonts, float size,
+                               TextClusters grouping) {
     std::vector<ShapedRun> result;
-    for (const Run& run : itemize(text, points, levels, fonts)) {
+    for (const Run& run : itemize(text, points, levels, fonts, grouping)) {
       ShapedRun shaped;
       shaped.instance = fonts.candidates[run.candidate].instance;
       shaped.level = run.level;
@@ -995,10 +1033,10 @@ class Engine {
   }
 
   TextLine make_line(std::string text, std::size_t source, const std::vector<std::uint8_t>& levels,
-                     std::uint8_t paragraph_level, FontList& fonts, float size) {
+                     std::uint8_t paragraph_level, FontList& fonts, float size, TextClusters grouping) {
     TextLine line;
     const auto points = codepoints(text);
-    auto runs = shape(text, points, levels, fonts, size);
+    auto runs = shape(text, points, levels, fonts, size, grouping);
     std::vector<std::uint8_t> run_levels;
     for (const auto& run : runs) run_levels.push_back(run.level);
     float pen = 0.0F;
@@ -1047,11 +1085,11 @@ class Engine {
     layout.clip_valid = valid;
   }
 
-  std::string ellipsize(std::string_view text, float max_width, TextEllipsize mode, std::uint8_t level,
-                        FontList& fonts, float size) {
+  std::string ellipsize(std::string_view text, float max_width, TextEllipsize mode, TextClusters cuts,
+                        TextClusters grouping, std::uint8_t level, FontList& fonts, float size) {
     const auto points = codepoints(text);
     const auto values = values_of(points);
-    const auto runs = shape(text, points, resolve_levels(values, level), fonts, size);
+    const auto runs = shape(text, points, resolve_levels(values, level), fonts, size, grouping);
     float total = 0.0F;
     for (const auto& run : runs) total += run.width;
     if (total <= max_width || mode == TextEllipsize::none) return std::string(text);
@@ -1059,14 +1097,15 @@ class Engine {
     float ellipsis_width = 0.0F;
     {
       const auto ellipsis_points = codepoints(ellipsis);
-      for (const auto& run : shape(ellipsis, ellipsis_points, {level}, fonts, size)) ellipsis_width += run.width;
+      for (const auto& run : shape(ellipsis, ellipsis_points, {level}, fonts, size, grouping)) ellipsis_width += run.width;
     }
     const float room = max_width - ellipsis_width;
     if (room <= 0.0F) return std::string(ellipsis);
     const auto widths = prefix_widths(runs, text.size());
     std::vector<std::size_t> boundaries;
+    const auto clusters = cluster_boundaries(values, cuts);
     for (std::size_t i = 0; i < points.size(); ++i)
-      if (cluster_boundary(values, i)) boundaries.push_back(points[i].offset);
+      if (clusters[i]) boundaries.push_back(points[i].offset);
     boundaries.push_back(text.size());
 
     const auto prefix_end = [&](float budget) {
@@ -1122,15 +1161,17 @@ class Engine {
     const auto values = values_of(points);
     const auto bidi = bidi::resolve(values, options.direction);
     const std::size_t n = values.size();
+    const TextClusters grouping = options.cluster_fonts ? options.clusters : TextClusters::extended;
     if (n == 0) {
-      layout.lines.push_back(make_line({}, source, {}, bidi.level, fonts, size));
+      layout.lines.push_back(make_line({}, source, {}, bidi.level, fonts, size, grouping));
       return;
     }
     const auto breaks = line_breaks(values);
+    const auto clusters = cluster_boundaries(values, options.clusters);
     const bool wrap = options.max_width > 0.0F;
     std::vector<float> width_at(n + 1, 0.0F);
     if (wrap) {
-      const auto runs = shape(paragraph, points, bidi.levels, fonts, size);
+      const auto runs = shape(paragraph, points, bidi.levels, fonts, size, grouping);
       const auto bytes = prefix_widths(runs, paragraph.size());
       for (std::size_t i = 0; i < n; ++i) width_at[i] = bytes[points[i].offset];
       width_at[n] = bytes[paragraph.size()];
@@ -1163,7 +1204,7 @@ class Engine {
           }
           if (j == hard) break;
           if (breaks[j] == Break::allowed) last_allowed = j;
-          if (cluster_boundary(values, j)) last_cluster = j;
+          if (clusters[j]) last_cluster = j;
         }
       }
       ranges.push_back({start, end, end != hard});
@@ -1180,17 +1221,17 @@ class Engine {
       const Range& range = ranges[i];
       if (truncated && i + 1 == kept) {
         const std::string text = ellipsize(paragraph.substr(offset(range.begin)), options.max_width,
-                                           options.ellipsize, bidi.level, fonts, size);
+                                           options.ellipsize, options.clusters, grouping, bidi.level, fonts, size);
         const auto text_values = values_of(codepoints(text));
         layout.lines.push_back(
-            make_line(text, npos, resolve_levels(text_values, bidi.level), bidi.level, fonts, size));
+            make_line(text, npos, resolve_levels(text_values, bidi.level), bidi.level, fonts, size, grouping));
         continue;
       }
       const std::size_t end = content_end(range.begin, range.end, range.wrapped);
       const std::size_t begin_byte = offset(range.begin);
       layout.lines.push_back(make_line(std::string(paragraph.substr(begin_byte, offset(end) - begin_byte)),
                                        source + begin_byte, bidi::line_levels(values, bidi, range.begin, end),
-                                       bidi.level, fonts, size));
+                                       bidi.level, fonts, size, grouping));
     }
   }
 
@@ -1451,6 +1492,16 @@ bool contains_color_glyph(std::string_view text) {
     if ((c >= 0x2600 && c <= 0x27BF) || (c >= 0x1F000 && c <= 0x1FFFF)) return true;
   }
   return false;
+}
+
+std::vector<std::size_t> grapheme_offsets(std::string_view text) {
+  const auto points = codepoints(text);
+  const auto clusters = cluster_boundaries(values_of(points));
+  std::vector<std::size_t> offsets;
+  for (std::size_t i = 0; i < points.size(); ++i)
+    if (clusters[i]) offsets.push_back(points[i].offset);
+  offsets.push_back(text.size());
+  return offsets;
 }
 
 }  // namespace vw::detail

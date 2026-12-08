@@ -223,14 +223,10 @@ class Generator {
     out_ << "\n";
     if (!namespace_.empty()) out_ << "namespace " << namespace_ << " {\n\n";
     for (const auto& code : file_.prelude) verbatim(code.at, code.text);
-    {
-      Scope scope(*this);
-      for (const auto& constant : file_.constants) {
-        if (local(constant.name)) throw Error(constant.at, "'" + constant.name + "' is already defined");
-        line(constant.at, std::format("inline const auto {} = {};", constant.name, expression(*constant.value)));
-        declare(constant.name);
-        constants_.insert(constant.name);
-      }
+    for (const auto& constant : file_.constants) {
+      if (local(constant.name)) throw Error(constant.at, "'" + constant.name + "' is already defined");
+      line(constant.at, std::format("inline auto {}() {{ return {}; }}", constant.name, expression(*constant.value)));
+      constants_.insert(constant.name);
     }
     if (!file_.constants.empty()) out_ << "\n";
     for (const auto& view : file_.views) generate(view);
@@ -566,7 +562,7 @@ class Generator {
         throw Error(node.at, std::format("flex sets {}, which {} does not have", main->first, spec.name));
       line(node.at, std::format("{}.{} = {};", props, main->first, main->second));
     }
-    if ((spec.kind == Kind::control || spec.kind == Kind::listview) &&
+    if ((spec.kind == Kind::control || spec.kind == Kind::listview || spec.kind == Kind::text_field) &&
         (argument(node, "id") == nullptr || element_id(node) != nullptr))
       line(node.at, std::format("{}.id = {};", props, key(node.at)));
     name_element(node, props);
@@ -576,8 +572,11 @@ class Generator {
       case Kind::surface: {
         if (node.children.empty()) throw Error(node.at, "a Surface needs content");
         if (argument(node, "output")) line(node.at, std::format("facet::use_output({}.output);", props));
-        boxes_.push_back({argument(node, "width") ? std::optional(std::format("*{}.width", props)) : std::nullopt,
-                          argument(node, "height") ? std::optional(std::format("*{}.height", props)) : std::nullopt});
+        boxes_.push_back(
+            {argument(node, "width") ? std::optional(std::format("facet::surface_extent(*{}.width, true)", props))
+                                     : std::nullopt,
+             argument(node, "height") ? std::optional(std::format("facet::surface_extent(*{}.height, false)", props))
+                                      : std::nullopt});
         const std::string children = block(node.children);
         boxes_.pop_back();
         line(node.at, std::format("(void)facet::group(ui, {});", children));
@@ -618,7 +617,8 @@ class Generator {
         const Box parent = box();
         Box inside{inner("width", parent.width), inner("height", parent.height)};
         if (spec.kind == Kind::grid && inside.width)
-          inside.width = std::format("(({0} - {1}.gap * ({1}.columns - 1)) / {1}.columns)", *inside.width, props);
+          inside.width = std::format("(({0} - {1}.gap * (std::max({1}.columns, 1) - 1)) / std::max({1}.columns, 1))",
+                                     *inside.width, props);
         boxes_.push_back(inside);
         std::vector<FlexSlot> flex;
         const std::string children = block(node.children, spec.kind == Kind::grid ? nullptr : &flex);
@@ -643,7 +643,7 @@ class Generator {
           for (const auto& slot : flex) {
             line(slot.node->at, "{");
             ++indent_;
-            const std::string share = std::format("{} * {} / ({})", spare, slot.weight, total);
+            const std::string share = std::format("(({1}) > 0.0F ? {0} * {2} / ({1}) : 0.0F)", spare, total, slot.weight);
             const std::string built = element(*slot.node, std::pair{axis, share});
             if (const Argument* id = element_id(*slot.node))
             {
@@ -682,9 +682,11 @@ class Generator {
     // Rows render while the list is built, so they may refer to everything
     // around them; `ui` is whichever Ui the row is drawn into.
     const std::string rows = fresh("rows");
-    line(render.at, std::format("const auto {} = [&](vw::Ui& ui, std::size_t {}) -> vw::Widget {{", rows,
+    line(render.at, std::format("const auto {} = [&](vw::Ui& ui, std::size_t {}_row) -> vw::Widget {{", rows,
                                 render.parameters.front()));
     ++indent_;
+    line(render.at, std::format("const auto {0} = static_cast<std::ptrdiff_t>({0}_row);", render.parameters.front()));
+    line(render.at, std::format("(void){};", render.parameters.front()));
     {
       Scope scope(*this, render.parameters);
       keys_.push_back(render.parameters.front());
@@ -860,7 +862,7 @@ class Generator {
     switch (type) {
       case Type::number: return std::format("static_cast<float>({})", expression(value));
       case Type::integer: return std::format("static_cast<int>({})", expression(value));
-      case Type::size: return std::format("static_cast<std::size_t>({})", expression(value));
+      case Type::size: return std::format("facet::size_of({})", expression(value));
       case Type::boolean: return std::format("static_cast<bool>({})", expression(value));
       case Type::string:
         return value.kind == Expr::Kind::string ? quote(value.text)
@@ -901,7 +903,7 @@ class Generator {
       return value.text.size() == 7 ? std::format("vw::rgb(0x{})", value.text.substr(1))
                                     : std::format("vw::rgba(0x{})", value.text.substr(1));
     }
-    return expression(value);  // a C++ vw::Color in scope
+    return std::format("facet::color({})", expression(value));
   }
 
   std::string handler(const Expr& value) {
@@ -1037,6 +1039,12 @@ class Generator {
         if (lambdas_ > 0 && parameter(value.text) && !shadowed(value.text)) return "(*" + reference(value.text) + ")";
         // The monitor being drawn on, unless the view names something screen.
         if (value.text == "screen" && !local(value.text) && !parameter(value.text)) return "facet::screen()";
+        if (constants_.contains(value.text) && !parameter(value.text) &&
+            std::ranges::none_of(scopes_, [&](const auto& scope) { return scope.contains(value.text); }))
+          return value.text + "()";
+        if (value.text.find('-') != std::string::npos)
+          throw Error(value.at, std::format("'{}' is a dashed name, which only enum values have; write a - b, with "
+                                            "spaces, to subtract", value.text));
         // An element named further down (or inside another block): its box
         // from the previous frame.
         if (!local(value.text) && !parameter(value.text))
@@ -1049,10 +1057,10 @@ class Generator {
         return value.text;
       case K::member:
         if (auto qualified = qualified_name(value)) return *qualified;
-        if (value.text == "length") return std::format("std::size({})", expression(*value.operands[0]));
+        if (value.text == "length") return std::format("facet::length({})", expression(*value.operands[0]));
         return std::format("{}.{}", expression(*value.operands[0]), value.text);
       case K::index:
-        return std::format("{}[{}]", expression(*value.operands[0]), expression(*value.operands[1]));
+        return std::format("facet::at({}, {})", expression(*value.operands[0]), expression(*value.operands[1]));
       case K::call: {
         const Expr& callee = *value.operands[0];
         if (callee.kind == K::identifier && callee.text == "animate" && !local("animate")) return animate(value);
