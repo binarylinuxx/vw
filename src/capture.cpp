@@ -46,6 +46,10 @@ std::uint32_t to_rgba(std::uint32_t pixel, std::uint32_t format) {
   }
 }
 
+bool ten_bit(std::uint32_t format) {
+  return format == generated::WL_SHM_FORMAT_XRGB2101010 || format == generated::WL_SHM_FORMAT_XBGR2101010;
+}
+
 // zwwm writes the token at startup and names it in ZWWM_CAPTURE_TOKEN; a
 // client started some other way finds it next to the Wayland socket.
 std::vector<std::byte> read_capture_token() {
@@ -324,10 +328,16 @@ class Capturer {
     proxy->set_observer([&state, &protocol](Proxy& frame, std::uint32_t opcode,
                                             zwayland::wire::MessageParser& parser) {
       if (opcode == protocol.buffer) {
-        state.format = parser.read_uint();
-        state.width = parser.read_uint();
-        state.height = parser.read_uint();
-        state.stride = parser.read_uint();
+        const std::uint32_t format = parser.read_uint();
+        const std::uint32_t width = parser.read_uint();
+        const std::uint32_t height = parser.read_uint();
+        const std::uint32_t stride = parser.read_uint();
+        // Of several offered buffers, a 10-bit one keeps the output's full depth.
+        if (state.has_buffer && ten_bit(state.format) && !ten_bit(format)) return;
+        state.format = format;
+        state.width = width;
+        state.height = height;
+        state.stride = stride;
         state.has_buffer = true;
         return;
       }
@@ -375,6 +385,26 @@ class Capturer {
   }
 
   static Bitmap convert(const Frame& frame, const Shm& shm) {
+    const auto* bytes = static_cast<const unsigned char*>(shm.data);
+    if (ten_bit(frame.format)) {
+      // 10-bit outputs come back with sixteen bits a channel.
+      const bool red_low = frame.format == generated::WL_SHM_FORMAT_XBGR2101010;
+      const auto widen = [](std::uint32_t value) { return static_cast<std::uint64_t>((value << 6U) | (value >> 4U)); };
+      std::vector<std::uint64_t> pixels(static_cast<std::size_t>(frame.width) * frame.height);
+      for (std::uint32_t y = 0; y < frame.height; ++y) {
+        const std::uint32_t row = frame.y_invert ? frame.height - 1 - y : y;
+        const auto* source = reinterpret_cast<const std::uint32_t*>(bytes + static_cast<std::size_t>(row) * frame.stride);
+        auto* target = pixels.data() + static_cast<std::size_t>(y) * frame.width;
+        for (std::uint32_t x = 0; x < frame.width; ++x) {
+          const std::uint32_t word = source[x];
+          const std::uint64_t low = widen(word & 0x3ffU), mid = widen((word >> 10U) & 0x3ffU),
+                              high = widen((word >> 20U) & 0x3ffU);
+          const std::uint64_t red = red_low ? low : high, blue = red_low ? high : low;
+          target[x] = red | (mid << 16U) | (blue << 32U) | (0xffffULL << 48U);
+        }
+      }
+      return {frame.width, frame.height, {}, std::make_shared<const std::vector<std::uint64_t>>(std::move(pixels))};
+    }
     switch (frame.format) {
       case generated::WL_SHM_FORMAT_ARGB8888:
       case generated::WL_SHM_FORMAT_XRGB8888:
@@ -383,7 +413,6 @@ class Capturer {
       default: throw std::runtime_error("capture uses an unsupported pixel format");
     }
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(frame.width) * frame.height);
-    const auto* bytes = static_cast<const unsigned char*>(shm.data);
     for (std::uint32_t y = 0; y < frame.height; ++y) {
       const std::uint32_t row = frame.y_invert ? frame.height - 1 - y : y;
       const auto* source = reinterpret_cast<const std::uint32_t*>(bytes + static_cast<std::size_t>(row) * frame.stride);

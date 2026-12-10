@@ -28,7 +28,8 @@ struct CaptureProps {
   bool cursor = false;
 };
 
-// What the output shows now. Waits for the compositor (usually one frame),
+// What the output shows now. A 10-bit output comes back in Bitmap::rgba16
+// when the compositor offers its 10-bit format (zwwm does). Waits for the compositor (usually one frame),
 // so call it on a refresh interval rather than every build. Throws when the
 // compositor has no screencopy, the output is unknown, or the capture fails.
 Bitmap capture_output(const CaptureProps& props = {});

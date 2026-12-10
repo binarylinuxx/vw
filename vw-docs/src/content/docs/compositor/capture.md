@@ -13,6 +13,8 @@ description: Output capture through wlr-screencopy, and per-window capture on zw
 | `region` | `{x, y, width, height}` in the output's logical coordinates; unset captures it all |
 | `cursor` | include the pointer |
 
+On a 10-bit output that the compositor offers in its 10-bit format (zwwm does), the bitmap carries `rgba16`, sixteen bits a channel, so nothing is rounded away; `save_png` writes it as a 16-bit PNG.
+
 A full 1080p capture takes about one frame, so take one on a refresh interval or when an event says the screen changed, not in every build.
 
 ## Windows
