@@ -298,6 +298,7 @@ Widget Ui::push(std::size_t begin, float width, float height, const Rectangle& s
   interaction.on_scroll_x = input.on_scroll_x;
   interaction.on_touch = input.on_touch;
   interaction.on_hover = input.on_hover;
+  interaction.on_motion = input.on_motion;
   interaction.drag_button = input.drag_button;
   if (input.hover) {
     interaction.hover_scale = input.hover->scale;
@@ -308,7 +309,7 @@ Widget Ui::push(std::size_t begin, float width, float height, const Rectangle& s
   if (style.visible && (interaction.clickable() || interaction.has_hover_color ||
                         interaction.hover_scale != 1.0F || interaction.draggable() ||
                         interaction.on_scroll || interaction.on_scroll_x || interaction.on_touch ||
-                        interaction.on_hover)) {
+                        interaction.on_hover || interaction.on_motion)) {
     for (std::size_t index = begin; index < scene_.rectangles.size(); ++index)
       interaction.original_colors.push_back(scene_.rectangles[index].color);
     scene_.interactions.push_back(std::move(interaction));

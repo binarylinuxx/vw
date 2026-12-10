@@ -11,6 +11,7 @@ description: Pointer input is per widget; keys go to one handler per surface and
 | `on_right_click`, `on_middle_click` | `ClickEvent`: when set, right or middle clicks go here instead of `on_click` |
 | `hover` | `Hover {color, scale, duration}`: a tint and scale animated without rebuilding |
 | `on_hover` | `bool inside` — entering and leaving, even under other widgets; rebuilds afterwards |
+| `on_motion` | `MotionEvent {x, y}` in surface pixels, as the pointer moves over the topmost widget that has it; rebuilds at most once a frame |
 | `on_drag_start`, `on_drag`, `on_drag_end` | `DragEvent {x, y, start_x, start_y, dx, dy, delta_x, delta_y, button, cancelled}` |
 | `on_scroll` | `ScrollEvent {x, y, delta}` — positive scrolls down |
 | `on_scroll_x` | `ScrollEvent` sideways: tilt wheels, touchpads, horizontal swipes; positive scrolls right |

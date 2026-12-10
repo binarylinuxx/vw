@@ -809,6 +809,16 @@ void WaylandWidget::pointer_motion(double x, double y) {
     }
     set_cursor(shape);
   }
+  // Motion goes to the topmost widget under the pointer that asks for it; the
+  // redraw waits for the next frame callback, like a drag's.
+  for (std::size_t index = scene_.interactions.size(); pointer_inside_ && index > 0; --index) {
+    const Interaction& interaction = scene_.interactions[index - 1];
+    if (!interaction.enabled || !interaction.on_motion || !interaction_contains(interaction, x, y)) continue;
+    const MotionHandler handler = interaction.on_motion;
+    invoke(handler, "motion", MotionEvent{x, y});
+    drag_refresh_pending_ = true;
+    break;
+  }
   // Passive hover handlers track containment, not the topmost widget.
   std::vector<std::pair<HoverHandler, bool>> crossings;
   for (Interaction& interaction : scene_.interactions) {

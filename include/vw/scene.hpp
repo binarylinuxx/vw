@@ -44,6 +44,12 @@ struct DragEvent {
   bool cancelled = false;
 };
 
+// The pointer moved over a widget, in surface pixels.
+struct MotionEvent {
+  double x = 0.0;
+  double y = 0.0;
+};
+
 struct FocusEvent {
   bool active = false;
   // zwwm focus-grab dismissal reason; meaningful only when !active.
@@ -108,6 +114,7 @@ using ScrollHandler = std::function<void(const ScrollEvent&)>;
 using TouchHandler = std::function<void(const TouchEvent&)>;
 // The pointer entered (true) or left (false) a widget.
 using HoverHandler = std::function<void(bool inside)>;
+using MotionHandler = std::function<void(const MotionEvent&)>;
 // Return true when the key was handled; other keys go to the focused text field.
 using KeyHandler = std::function<bool(const KeyEvent&)>;
 using DragHandler = std::function<void(const DragEvent&)>;
@@ -263,6 +270,7 @@ struct Interaction {
   ScrollHandler on_scroll_x;
   TouchHandler on_touch;
   HoverHandler on_hover;
+  MotionHandler on_motion;
   // Whether the pointer is within the rectangle, for on_hover.
   bool pointer_inside = false;
   std::uint32_t drag_button = 272;

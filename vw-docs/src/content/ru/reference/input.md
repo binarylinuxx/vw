@@ -11,6 +11,7 @@ description: Ввод указателя — у каждого виджета с
 | `on_right_click`, `on_middle_click` | `ClickEvent`: если заданы, правые и средние клики идут сюда, а не в `on_click` |
 | `hover` | `Hover {color, scale, duration}`: оттенок и масштаб, анимируемые без пересборки |
 | `on_hover` | `bool inside` — вход и выход, даже под другими виджетами; после этого пересборка |
+| `on_motion` | `MotionEvent {x, y}` в пикселях поверхности, пока указатель движется над самым верхним виджетом с этим обработчиком; пересборка не чаще раза за кадр |
 | `on_drag_start`, `on_drag`, `on_drag_end` | `DragEvent {x, y, start_x, start_y, dx, dy, delta_x, delta_y, button, cancelled}` |
 | `on_scroll` | `ScrollEvent {x, y, delta}` — положительное значение прокручивает вниз |
 | `on_scroll_x` | `ScrollEvent` вбок: наклон колёсика, тачпады, горизонтальные свайпы; положительное — вправо |

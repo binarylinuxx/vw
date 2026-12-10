@@ -119,6 +119,9 @@ struct Input {
   // top of it (like QML's HoverHandler). The scene rebuilds afterwards, so
   // handlers can open and close hover popouts by changing state.
   HoverHandler on_hover;
+  // The pointer moved over the widget, the topmost one under it with
+  // on_motion (loupes, crosshairs). Rebuilds at most once a frame.
+  MotionHandler on_motion;
   std::uint32_t drag_button = mouse::left;
 };
 
