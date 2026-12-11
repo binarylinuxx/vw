@@ -4,6 +4,7 @@
 #include "image_decode_internal.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -106,13 +107,129 @@ std::string decode_key(const std::filesystem::path& path, int target_width, int 
   return path.string() + (is_svg(path) ? ":" + std::to_string(target_width) + "x" + std::to_string(target_height) : "");
 }
 
+// Read the first `n` bytes of a file: enough for header-only size probes.
+std::vector<std::uint8_t> read_prefix(const std::filesystem::path& path, std::size_t n) {
+  std::error_code error;
+  auto file_size = std::filesystem::file_size(path, error);
+  if (error) return {};
+  n = std::min(n, static_cast<std::size_t>(file_size));
+  if (n == 0) return {};
+  std::ifstream file(path, std::ios::binary);
+  if (!file) return {};
+  std::vector<std::uint8_t> bytes(n);
+  file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(n));
+  const auto got = static_cast<std::size_t>(file.gcount());
+  if (got < n) bytes.resize(got);
+  return bytes;
+}
+
+std::optional<std::pair<float, float>> png_size(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 24 || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) != 0) return std::nullopt;
+  detail::Reader r(bytes.subspan(16, 8));
+  return std::pair{static_cast<float>(r.be32()), static_cast<float>(r.be32())};
+}
+
+std::optional<std::pair<float, float>> jpeg_size(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return std::nullopt;
+  std::size_t pos = 2;
+  while (pos + 4 <= bytes.size()) {
+    if (bytes[pos] != 0xFF) { ++pos; continue; }
+    const std::uint8_t marker = bytes[pos + 1];
+    const bool sof =
+        (marker >= 0xC0 && marker <= 0xC3 && marker != 0xC4) ||
+        (marker >= 0xC5 && marker <= 0xC7) ||
+        (marker >= 0xC9 && marker <= 0xCB);
+    if (sof) {
+      if (pos + 9 > bytes.size()) break;
+      detail::Reader r(bytes.subspan(pos + 3, 6));
+      (void)r.u8();            // precision
+      const std::uint32_t height = r.be16();
+      const std::uint32_t width = r.be16();
+      return std::pair{static_cast<float>(width), static_cast<float>(height)};
+    }
+    if (marker == 0xD9 || marker == 0xDA) break;  // EOI or SOS: no SOF follows
+    if (pos + 4 > bytes.size()) break;
+    detail::Reader r(bytes.subspan(pos + 2, 2));
+    const std::uint32_t length = r.be16();
+    if (length < 2) break;
+    pos += 2 + length;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::pair<float, float>> webp_size(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
+      std::memcmp(bytes.data() + 8, "WEBP", 4) != 0)
+    return std::nullopt;
+  std::size_t pos = 12;
+  while (pos + 8 <= bytes.size()) {
+    detail::Reader chunk(bytes.subspan(pos, 8));
+    const std::uint32_t kind = chunk.le32();
+    const std::uint32_t size = chunk.le32();
+    const std::span<const std::uint8_t> data = bytes.subspan(pos + 8, size);
+    if (kind == 0x58385056U && data.size() >= 10) {  // "VP8X"
+      detail::Reader r(data.subspan(4, 6));
+      const std::uint32_t width = r.le24() + 1;
+      const std::uint32_t height = r.le24() + 1;
+      return std::pair{static_cast<float>(width), static_cast<float>(height)};
+    }
+    if (kind == 0x20385056U && data.size() >= 7) {  // "VP8 "
+      detail::Reader r(data.subspan(3, 4));
+      const std::uint32_t width = r.le16() & 0x3FFF;
+      const std::uint32_t height = r.le16() & 0x3FFF;
+      return std::pair{static_cast<float>(width), static_cast<float>(height)};
+    }
+    if (kind == 0x4C385056U && data.size() >= 5) {  // "VP8L"
+      // After the 0x2F signature byte: width-1 (14 bits), height-1 (14 bits),
+      // packed LSB-first across the next 4 bytes.
+      const std::uint32_t packed = static_cast<std::uint32_t>(data[1]) |
+                                   static_cast<std::uint32_t>(data[2]) << 8 |
+                                   static_cast<std::uint32_t>(data[3]) << 16 |
+                                   static_cast<std::uint32_t>(data[4]) << 24;
+      const std::uint32_t width = (packed & 0x3FFFU) + 1;
+      const std::uint32_t height = ((packed >> 14) & 0x3FFFU) + 1;
+      return std::pair{static_cast<float>(width), static_cast<float>(height)};
+    }
+    pos += 8 + size + (size & 1U);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::pair<float, float>> bmp_size(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 14 || std::memcmp(bytes.data(), "BM", 2) != 0) return std::nullopt;
+  detail::Reader r(bytes.subspan(14, 4));
+  const std::uint32_t header_size = r.le32();
+  if (header_size == 12) {
+    if (bytes.size() < 24) return std::nullopt;
+    detail::Reader s(bytes.subspan(18, 4));
+    return std::pair{static_cast<float>(s.le16()), static_cast<float>(s.le16())};
+  }
+  if (bytes.size() < 26) return std::nullopt;
+  detail::Reader s(bytes.subspan(18, 8));
+  return std::pair{static_cast<float>(s.le32()), static_cast<float>(s.le32())};
+}
+
+std::optional<std::pair<float, float>> gif_size(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 10 ||
+      (std::memcmp(bytes.data(), "GIF87a", 6) != 0 && std::memcmp(bytes.data(), "GIF89a", 6) != 0))
+    return std::nullopt;
+  detail::Reader r(bytes.subspan(6, 4));
+  return std::pair{static_cast<float>(r.le16()), static_cast<float>(r.le16())};
+}
+
+std::optional<std::pair<float, float>> tga_size(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 18) return std::nullopt;
+  detail::Reader r(bytes.subspan(12, 4));
+  return std::pair{static_cast<float>(r.le16()), static_cast<float>(r.le16())};
+}
+
 int target_dimension(float requested) { return requested > 0 ? static_cast<int>(std::ceil(requested)) : 0; }
 
 // Decoded images by file (and size, for SVG). The lock covers lookups only:
 // decoding runs outside it, so a worker decode never stalls a build.
 struct DecodeCache {
   std::mutex mutex;
-  std::unordered_map<std::string, std::shared_ptr<const DecodedImage>> entries;
+  std::unordered_map<std::string, std::shared_ptr<DecodedImage>> entries;
   // Files that failed, by key and modification time, so async loads do not
   // retry them on every rebuild.
   std::unordered_map<std::string, std::filesystem::file_time_type> failed;
@@ -123,7 +240,7 @@ DecodeCache& decode_cache() {
   return cache;
 }
 
-std::shared_ptr<const DecodedImage> cached_image(const std::string& key, std::filesystem::file_time_type modified) {
+std::shared_ptr<DecodedImage> cached_image(const std::string& key, std::filesystem::file_time_type modified) {
   DecodeCache& cache = decode_cache();
   std::lock_guard _(cache.mutex);
   const auto found = cache.entries.find(key);
@@ -131,14 +248,191 @@ std::shared_ptr<const DecodedImage> cached_image(const std::string& key, std::fi
   return nullptr;
 }
 
-std::shared_ptr<const DecodedImage> decode_image(const std::filesystem::path& path,
-                                                  float requested_width, float requested_height) {
+// ---------------------------------------------------------------------------
+// Optional on-disk decode cache, gated behind the VW_IMAGE_CACHE environment
+// variable. Stored as: magic "VWIM", version, width, height, deep flag, pixel
+// data (4 or 8 bytes per pixel), delays count + data, loops. Mips are rebuilt
+// on load. Only single-frame images are cached (animated frames re-decode).
+
+bool disk_cache_enabled() {
+  const char* value = std::getenv("VW_IMAGE_CACHE");
+  return value && std::strcmp(value, "1") == 0;
+}
+
+std::string cache_dir() {
+  const char* home = std::getenv("HOME");
+  if (!home || home[0] == 0) return "";
+  std::filesystem::path dir = home;
+  dir /= ".cache";
+  dir /= "vw";
+  dir /= "images";
+  std::error_code error;
+  std::filesystem::create_directories(dir, error);
+  return error ? "" : dir.string();
+}
+
+// FNV-1a 64-bit, hex-encoded: short, dependency-free, collision-resistant enough.
+std::string hash_key(const std::string& text) {
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char c : text) {
+    hash ^= c;
+    hash *= 1099511628211ULL;
+  }
+  static constexpr const char* hex = "0123456789abcdef";
+  std::string out;
+  out.reserve(16);
+  for (int i = 60; i >= 0; i -= 4)
+    out.push_back(hex[(hash >> static_cast<unsigned>(i)) & 15U]);
+  return out;
+}
+
+std::optional<detail::DecodedRaster> read_disk_cache(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) return std::nullopt;
+  char magic[4];
+  if (!file.read(magic, 4) || std::memcmp(magic, "VWIM", 4) != 0) return std::nullopt;
+  std::uint32_t version = 0;
+  if (!file.read(reinterpret_cast<char*>(&version), 4) || version != 1) return std::nullopt;
+  std::int32_t width = 0, height = 0;
+  std::uint8_t deep = 0;
+  if (!file.read(reinterpret_cast<char*>(&width), 4) || !file.read(reinterpret_cast<char*>(&height), 4) ||
+      !file.read(reinterpret_cast<char*>(&deep), 1))
+    return std::nullopt;
+  if (width <= 0 || height <= 0) return std::nullopt;
+  detail::DecodedRaster image;
+  image.width = static_cast<int>(width);
+  image.height = static_cast<int>(height);
+  const std::size_t pixels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+  if (deep != 0) {
+    image.rgba16.assign(pixels, 0);
+    file.read(reinterpret_cast<char*>(image.rgba16.data()), pixels * sizeof(std::uint64_t));
+  } else {
+    image.rgba.assign(pixels, 0);
+    file.read(reinterpret_cast<char*>(image.rgba.data()), pixels * sizeof(std::uint32_t));
+  }
+  if (!file) return std::nullopt;
+  std::uint32_t delays_count = 0;
+  if (!file.read(reinterpret_cast<char*>(&delays_count), 4)) return std::nullopt;
+  image.delays_ms.resize(delays_count);
+  if (delays_count > 0 &&
+      !file.read(reinterpret_cast<char*>(image.delays_ms.data()), delays_count * sizeof(int)))
+    return std::nullopt;
+  std::int32_t loops = 0;
+  if (!file.read(reinterpret_cast<char*>(&loops), 4)) return std::nullopt;
+  image.loops = loops;
+  return image;
+}
+
+bool write_disk_cache(const std::filesystem::path& path, const detail::DecodedRaster& image) {
+  const std::size_t pixels = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height);
+  const bool deep = image.deep();
+  const std::string temporary = path.string() + ".tmp." + std::to_string(getpid());
+  std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+  if (!file) return false;
+  const char magic[4] = {'V', 'W', 'I', 'M'};
+  const std::uint32_t version = 1;
+  file.write(magic, 4);
+  file.write(reinterpret_cast<const char*>(&version), 4);
+  const std::int32_t width = image.width, height = image.height;
+  const std::uint8_t deep_flag = deep ? 1 : 0;
+  file.write(reinterpret_cast<const char*>(&width), 4);
+  file.write(reinterpret_cast<const char*>(&height), 4);
+  file.write(reinterpret_cast<const char*>(&deep_flag), 1);
+  if (deep)
+    file.write(reinterpret_cast<const char*>(image.rgba16.data()), pixels * sizeof(std::uint64_t));
+  else
+    file.write(reinterpret_cast<const char*>(image.rgba.data()), pixels * sizeof(std::uint32_t));
+  const std::uint32_t delays_count = static_cast<std::uint32_t>(image.delays_ms.size());
+  file.write(reinterpret_cast<const char*>(&delays_count), 4);
+  if (delays_count > 0)
+    file.write(reinterpret_cast<const char*>(image.delays_ms.data()), delays_count * sizeof(int));
+  const std::int32_t loops = image.loops;
+  file.write(reinterpret_cast<const char*>(&loops), 4);
+  if (!file.flush()) {
+    std::error_code error;
+    std::filesystem::remove(temporary, error);
+    return false;
+  }
+  file.close();
+  std::error_code error;
+  std::filesystem::rename(temporary, path, error);
+  if (error) std::filesystem::remove(temporary, error);
+  return !error;
+}
+
+// The source region `crop`, area-averaged down to target_width x
+// target_height when it is larger (never upscaled: the raster shader
+// stretches). Averaging per channel is enough for photos and icons.
+struct Crop {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+};
+
+template <typename Pixel>
+std::vector<Pixel> resample(const std::vector<Pixel>& source, int source_width, const Crop& crop,
+                            int target_width, int target_height) {
+  constexpr int bits = sizeof(Pixel) * 2;
+  constexpr Pixel mask = (Pixel{1} << bits) - 1;
+  std::vector<Pixel> pixels(static_cast<std::size_t>(target_width) * static_cast<std::size_t>(target_height));
+  const double step_x = static_cast<double>(crop.width) / target_width;
+  const double step_y = static_cast<double>(crop.height) / target_height;
+  for (int y = 0; y < target_height; ++y) {
+    const int y0 = crop.y + static_cast<int>(y * step_y);
+    const int y1 = std::max(y0 + 1, std::min(crop.y + crop.height, crop.y + static_cast<int>((y + 1) * step_y)));
+    for (int x = 0; x < target_width; ++x) {
+      const int x0 = crop.x + static_cast<int>(x * step_x);
+      const int x1 = std::max(x0 + 1, std::min(crop.x + crop.width, crop.x + static_cast<int>((x + 1) * step_x)));
+      std::uint64_t sum[4] = {0, 0, 0, 0};
+      for (int sy = y0; sy < y1; ++sy)
+        for (int sx = x0; sx < x1; ++sx) {
+          const Pixel pixel = source[static_cast<std::size_t>(sy) * static_cast<std::size_t>(source_width) + static_cast<std::size_t>(sx)];
+          for (int channel = 0; channel < 4; ++channel) sum[channel] += (pixel >> (channel * bits)) & mask;
+        }
+      const auto count = static_cast<std::uint64_t>((x1 - x0) * (y1 - y0));
+      Pixel result = 0;
+      for (int channel = 0; channel < 4; ++channel)
+        result |= static_cast<Pixel>((sum[channel] + count / 2) / count) << (channel * bits);
+      pixels[static_cast<std::size_t>(y) * static_cast<std::size_t>(target_width) + static_cast<std::size_t>(x)] = result;
+    }
+  }
+  return pixels;
+}
+
+std::shared_ptr<DecodedImage> decode_image(const std::filesystem::path& path,
+                                            float requested_width, float requested_height,
+                                            std::uint32_t max_width = 0, std::uint32_t max_height = 0) {
   const bool svg = is_svg(path);
   const int target_width = target_dimension(requested_width);
   const int target_height = target_dimension(requested_height);
   const std::string key = decode_key(path, target_width, target_height);
   const auto modified = std::filesystem::last_write_time(path);
   if (auto found = cached_image(key, modified)) return found;
+
+  // On-disk cache: skip the decode entirely when a matching file exists.
+  if (disk_cache_enabled()) {
+    const std::string dir = cache_dir();
+    if (!dir.empty()) {
+      const std::filesystem::path cached = dir + '/' + hash_key(key) + ".vwi";
+      if (auto raster = read_disk_cache(cached)) {
+        auto decoded = std::make_shared<DecodedImage>();
+        decoded->modified = modified;
+        decoded->width = raster->width;
+        decoded->height = raster->height;
+        if (raster->deep())
+          decoded->rgba16 = std::make_shared<const std::vector<std::uint64_t>>(std::move(raster->rgba16));
+        else
+          decoded->rgba = std::make_shared<const std::vector<std::uint32_t>>(std::move(raster->rgba));
+        decoded->delays_ms = std::move(raster->delays_ms);
+        decoded->loops = raster->loops;
+        decoded->mips = build_mips({decoded->width, decoded->height, decoded->rgba, decoded->rgba16});
+        std::lock_guard _(decode_cache().mutex);
+        decode_cache().entries[key] = decoded;
+        return decoded;
+      }
+    }
+  }
 
   DecodeCache& cache = decode_cache();
   detail::DecodedRaster raster;
@@ -164,6 +458,32 @@ std::shared_ptr<const DecodedImage> decode_image(const std::filesystem::path& pa
   decoded->height = raster.height;
   if (raster.deep()) decoded->rgba16 = std::make_shared<const std::vector<std::uint64_t>>(std::move(raster.rgba16));
   else decoded->rgba = std::make_shared<const std::vector<std::uint32_t>>(std::move(raster.rgba));
+
+  // Downscale straight out of the decoder when the source is larger than the
+  // requested maximum: a 4K wallpaper shown as a 176x110 carousel card never
+  // needs its full raster in memory.
+  const bool need_downscale =
+      (max_width > 0 && decoded->width > static_cast<int>(max_width)) ||
+      (max_height > 0 && decoded->height > static_cast<int>(max_height));
+  if (need_downscale) {
+    float scale = 1.0F;
+    if (max_width > 0 && decoded->width > static_cast<int>(max_width))
+      scale = std::min(scale, static_cast<float>(max_width) / decoded->width);
+    if (max_height > 0 && decoded->height > static_cast<int>(max_height))
+      scale = std::min(scale, static_cast<float>(max_height) / decoded->height);
+    const int new_width = std::max(1, static_cast<int>(std::round(decoded->width * scale)));
+    const int new_height = std::max(1, static_cast<int>(std::round(decoded->height * scale)));
+    Crop full{0, 0, decoded->width, decoded->height};
+    if (decoded->rgba)
+      decoded->rgba = std::make_shared<const std::vector<std::uint32_t>>(
+          resample(*decoded->rgba, decoded->width, full, new_width, new_height));
+    else
+      decoded->rgba16 = std::make_shared<const std::vector<std::uint64_t>>(
+          resample(*decoded->rgba16, decoded->width, full, new_width, new_height));
+    decoded->width = new_width;
+    decoded->height = new_height;
+  }
+
   decoded->mips = build_mips({decoded->width, decoded->height, decoded->rgba, decoded->rgba16});
   decoded->delays_ms = std::move(raster.delays_ms);
   decoded->loops = raster.loops;
@@ -180,7 +500,7 @@ std::shared_ptr<const DecodedImage> decode_image(const std::filesystem::path& pa
   // would cost memory, while re-decoding on every new size made animated
   // wallpaper cards stutter.
   constexpr std::size_t retained_pixels = 16U * 1024U * 1024U;
-  std::shared_ptr<const DecodedImage> stored = decoded;
+  std::shared_ptr<DecodedImage> stored = decoded;
   if (static_cast<std::size_t>(raster.width) * static_cast<std::size_t>(raster.height) > retained_pixels) {
     auto proxy = std::make_shared<DecodedImage>(*decoded);
     proxy->rgba = {};
@@ -190,6 +510,27 @@ std::shared_ptr<const DecodedImage> decode_image(const std::filesystem::path& pa
   std::lock_guard _(cache.mutex);
   cache.entries[key] = stored;
   cache.failed.erase(key);
+  // Optional on-disk cache: write the decoded pixels so a later run skips the
+  // decode. Single-frame images only.
+  if (disk_cache_enabled() && decoded->frames.empty() && (decoded->rgba || decoded->rgba16)) {
+    const std::string dir = cache_dir();
+    if (!dir.empty()) {
+      detail::DecodedRaster out_raster;
+      out_raster.width = decoded->width;
+      out_raster.height = decoded->height;
+      if (decoded->rgba)
+        out_raster.rgba = *decoded->rgba;
+      else if (decoded->rgba16)
+        out_raster.rgba16 = *decoded->rgba16;
+      out_raster.delays_ms = decoded->delays_ms;
+      out_raster.loops = decoded->loops;
+      const std::filesystem::path cached = dir + '/' + hash_key(key) + ".vwi";
+      // Fire and forget: a failed write never blocks the build.
+      std::thread([cached, raster = std::move(out_raster)]() mutable {
+        (void)write_disk_cache(cached, raster);
+      }).detach();
+    }
+  }
   return decoded;
 }
 
@@ -277,46 +618,6 @@ Loader& loader() {
 }  // namespace
 
 namespace {
-
-struct Crop {
-  int x = 0;
-  int y = 0;
-  int width = 0;
-  int height = 0;
-};
-
-// The source region `crop`, area-averaged down to target_width x
-// target_height when it is larger (never upscaled: the raster shader
-// stretches). Averaging per channel is enough for photos and icons.
-template <typename Pixel>
-std::vector<Pixel> resample(const std::vector<Pixel>& source, int source_width, const Crop& crop,
-                            int target_width, int target_height) {
-  constexpr int bits = sizeof(Pixel) * 2;
-  constexpr Pixel mask = (Pixel{1} << bits) - 1;
-  std::vector<Pixel> pixels(static_cast<std::size_t>(target_width) * static_cast<std::size_t>(target_height));
-  const double step_x = static_cast<double>(crop.width) / target_width;
-  const double step_y = static_cast<double>(crop.height) / target_height;
-  for (int y = 0; y < target_height; ++y) {
-    const int y0 = crop.y + static_cast<int>(y * step_y);
-    const int y1 = std::max(y0 + 1, std::min(crop.y + crop.height, crop.y + static_cast<int>((y + 1) * step_y)));
-    for (int x = 0; x < target_width; ++x) {
-      const int x0 = crop.x + static_cast<int>(x * step_x);
-      const int x1 = std::max(x0 + 1, std::min(crop.x + crop.width, crop.x + static_cast<int>((x + 1) * step_x)));
-      std::uint64_t sum[4] = {0, 0, 0, 0};
-      for (int sy = y0; sy < y1; ++sy)
-        for (int sx = x0; sx < x1; ++sx) {
-          const Pixel pixel = source[static_cast<std::size_t>(sy) * static_cast<std::size_t>(source_width) + static_cast<std::size_t>(sx)];
-          for (int channel = 0; channel < 4; ++channel) sum[channel] += (pixel >> (channel * bits)) & mask;
-        }
-      const auto count = static_cast<std::uint64_t>((x1 - x0) * (y1 - y0));
-      Pixel result = 0;
-      for (int channel = 0; channel < 4; ++channel)
-        result |= static_cast<Pixel>((sum[channel] + count / 2) / count) << (channel * bits);
-      pixels[static_cast<std::size_t>(y) * static_cast<std::size_t>(target_width) + static_cast<std::size_t>(x)] = result;
-    }
-  }
-  return pixels;
-}
 
 // Fitted images by file, modification time, fit and size, so a fitted
 // wallpaper is decoded, cropped and scaled once rather than on every build.
@@ -511,33 +812,43 @@ std::vector<FittedBitmap>& fitted_bitmaps() {
 std::optional<std::pair<float, float>> image_size(const std::filesystem::path& path) {
   if (path.empty()) return std::nullopt;
   try {
-    if (!is_svg(path)) {
-      const auto image = decode_image(path, 0, 0);
-      if (image->width <= 0 || image->height <= 0) return std::nullopt;
-      return std::pair{static_cast<float>(image->width), static_cast<float>(image->height)};
-    }
-    using Size = std::optional<std::pair<float, float>>;
-    struct Entry { std::filesystem::file_time_type modified; Size size; };
-    static std::mutex mutex;
-    static std::unordered_map<std::string, Entry> cache;
     const auto modified = std::filesystem::last_write_time(path);
-    const auto key = path.string();
-    std::lock_guard _(mutex);
-    if (const auto it = cache.find(key); it != cache.end() && it->second.modified == modified)
-      return it->second.size;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return std::nullopt;
-    const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    const auto intrinsic = detail::svg_intrinsic_size(bytes);
-    Size size;
-    if (intrinsic && intrinsic->first > 0 && intrinsic->second > 0 &&
-        std::isfinite(intrinsic->first) && std::isfinite(intrinsic->second)) {
-      const float w = static_cast<float>(intrinsic->first), h = static_cast<float>(intrinsic->second);
-      if (std::isfinite(w) && std::isfinite(h) && w > 0 && h > 0) size = std::pair{w, h};
+    // Header-only fast paths: dimensions without decoding the whole file.
+    const std::vector<std::uint8_t> head = read_prefix(path, 64);
+    const std::span<const std::uint8_t> bytes(head);
+    if (auto size = png_size(bytes)) return size;
+    if (auto size = jpeg_size(bytes)) return size;
+    if (auto size = webp_size(bytes)) return size;
+    if (auto size = bmp_size(bytes)) return size;
+    if (auto size = gif_size(bytes)) return size;
+    if (auto size = tga_size(bytes)) return size;
+    if (is_svg(path)) {
+      using Size = std::optional<std::pair<float, float>>;
+      struct Entry { std::filesystem::file_time_type modified; Size size; };
+      static std::mutex mutex;
+      static std::unordered_map<std::string, Entry> cache;
+      const auto key = path.string();
+      std::lock_guard _(mutex);
+      if (const auto it = cache.find(key); it != cache.end() && it->second.modified == modified)
+        return it->second.size;
+      std::ifstream file(path, std::ios::binary);
+      if (!file) return std::nullopt;
+      const std::vector<std::uint8_t> svg_bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+      const auto intrinsic = detail::svg_intrinsic_size(svg_bytes);
+      Size size;
+      if (intrinsic && intrinsic->first > 0 && intrinsic->second > 0 &&
+          std::isfinite(intrinsic->first) && std::isfinite(intrinsic->second)) {
+        const float w = static_cast<float>(intrinsic->first), h = static_cast<float>(intrinsic->second);
+        if (std::isfinite(w) && std::isfinite(h) && w > 0 && h > 0) size = std::pair{w, h};
+      }
+      if (cache.size() >= 256) cache.clear();
+      cache.insert_or_assign(key, Entry{modified, size});
+      return size;
     }
-    if (cache.size() >= 256) cache.clear();
-    cache.insert_or_assign(key, Entry{modified, size});
-    return size;
+    // Everything else (PSD, HDR, PNM, ...): fall back to a full decode.
+    const auto image = decode_image(path, 0, 0);
+    if (image->width <= 0 || image->height <= 0) return std::nullopt;
+    return std::pair{static_cast<float>(image->width), static_cast<float>(image->height)};
   } catch (const std::exception&) {
     return std::nullopt;
   }
@@ -656,7 +967,7 @@ std::optional<Bitmap> load_image(const std::filesystem::path& path, std::uint32_
     if (is_svg(path)) {
       decoded = decode_image(path, static_cast<float>(max_width), static_cast<float>(max_height));
     } else {
-      decoded = decode_image(path, 0, 0);
+      decoded = decode_image(path, 0, 0, max_width, max_height);
     }
     float width = static_cast<float>(decoded->width), height = static_cast<float>(decoded->height);
     const float scale = std::min({1.0F, max_width > 0 ? static_cast<float>(max_width) / width : 1.0F,
