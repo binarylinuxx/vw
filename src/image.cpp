@@ -4,6 +4,7 @@
 #include "image_decode_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <chrono>
 #include <cmath>
@@ -12,6 +13,7 @@
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,6 +53,7 @@ struct DecodedImage {
   std::vector<std::shared_ptr<const DecodedImage>> frames;
   std::vector<int> delays_ms;
   int loops = 0;
+  mutable std::optional<std::chrono::steady_clock::time_point> started;
 };
 
 // The 2x2 average of a level, edges repeated for odd sizes.
@@ -103,8 +106,23 @@ bool is_svg(const std::filesystem::path& path) {
   return extension == ".svg" || extension == ".svgz";
 }
 
+// Size buckets leave room for nearby animated sizes without retaining a
+// full panorama for a thumbnail. SVG rasterization still uses exact sizes.
+int decode_bucket(int target) {
+  if (target <= 0) return 0;
+  int bucket = 64;
+  while (bucket < target && bucket < 8192) bucket *= 2;
+  return bucket;
+}
+
 std::string decode_key(const std::filesystem::path& path, int target_width, int target_height) {
-  return path.string() + (is_svg(path) ? ":" + std::to_string(target_width) + "x" + std::to_string(target_height) : "");
+  std::string key = path.string();
+  if (is_svg(path))
+    key += "\x1fsvg:" + std::to_string(target_width) + "x" + std::to_string(target_height);
+  else if (target_width || target_height)
+    key += "\x1fview:" + std::to_string(decode_bucket(target_width)) + "x" +
+           std::to_string(decode_bucket(target_height));
+  return key;
 }
 
 // Read the first `n` bytes of a file: enough for header-only size probes.
@@ -225,34 +243,140 @@ std::optional<std::pair<float, float>> tga_size(std::span<const std::uint8_t> by
 
 int target_dimension(float requested) { return requested > 0 ? static_cast<int>(std::ceil(requested)) : 0; }
 
-// Decoded images by file (and size, for SVG). The lock covers lookups only:
-// decoding runs outside it, so a worker decode never stalls a build.
+// A process may hold additional pixels in live scenes while it is drawing.
+// These limits cover ownership *by the decoded cache*, not active draws.
+constexpr std::size_t decoded_budget = 64U * 1024U * 1024U;
+constexpr std::size_t decoded_entry_budget = 48U * 1024U * 1024U;
+
+std::size_t pixel_bytes(const Pixels& rgba, const DeepPixels& rgba16) {
+  return (rgba ? rgba->capacity() * sizeof(std::uint32_t) : 0) +
+         (rgba16 ? rgba16->capacity() * sizeof(std::uint64_t) : 0);
+}
+
+std::size_t retained_bytes(const DecodedImage& image) {
+  const auto own = sizeof(DecodedImage) + pixel_bytes(image.rgba, image.rgba16) +
+      image.mips.capacity() * sizeof(Level) + image.frames.capacity() * sizeof(image.frames[0]) +
+      image.delays_ms.capacity() * sizeof(int);
+  std::size_t total = own;
+  for (const auto& mip : image.mips) total += pixel_bytes(mip.rgba, mip.rgba16);
+  for (const auto& frame : image.frames) total += retained_bytes(*frame);
+  return total;
+}
+
+// Keep smooth repeated animation/resize without retaining the largest
+// levels. All frames use the same level cutoff, with timings untouched.
+std::shared_ptr<DecodedImage> compact_image(const std::shared_ptr<DecodedImage>& image,
+                                            int target_width, int target_height) {
+  // For a cover crop a single axis can determine the reduction. Preserve
+  // both at the chosen tier; a zero omitted axis remains unrestricted.
+  const auto native_width = std::min(image->width, decode_bucket(target_width));
+  const auto native_height = std::min(image->height, decode_bucket(target_height));
+  std::size_t preferred_skip = 0;
+  if (native_width || native_height) {
+    for (const auto& mip : image->mips) {
+      if (mip.width < native_width || mip.height < native_height) break;
+      ++preferred_skip;
+    }
+  }
+  if (!preferred_skip && retained_bytes(*image) <= decoded_entry_budget) return image;
+  auto drop_levels = [](const DecodedImage& src, std::size_t skip) {
+    auto proxy = std::make_shared<DecodedImage>();
+    proxy->width = src.width;
+    proxy->height = src.height;
+    proxy->modified = src.modified;
+    const auto first = std::min(skip - 1, src.mips.size());
+    if (first < src.mips.size()) proxy->mips.assign(src.mips.begin() + first, src.mips.end());
+    else if (!src.mips.empty()) proxy->mips.push_back(src.mips.back());
+    else {
+      proxy->rgba = src.rgba;
+      proxy->rgba16 = src.rgba16;
+    }
+    return proxy;
+  };
+  for (std::size_t skip = std::max(std::size_t{1}, preferred_skip);
+       skip <= std::max(std::size_t{1}, image->mips.size()); ++skip) {
+    auto proxy = drop_levels(*image, skip);
+    proxy->delays_ms = image->delays_ms;
+    proxy->loops = image->loops;
+    for (const auto& frame : image->frames) proxy->frames.push_back(drop_levels(*frame, skip));
+    if (retained_bytes(*proxy) <= decoded_entry_budget) return proxy;
+  }
+  return {};
+}
+
+// No decoding or raster destruction while holding the cache mutex.
 struct DecodeCache {
+  struct Entry {
+    std::shared_ptr<DecodedImage> image;
+    std::size_t bytes;
+    std::list<std::string>::iterator recent;
+  };
   std::mutex mutex;
-  std::unordered_map<std::string, std::shared_ptr<DecodedImage>> entries;
-  // Files that failed, by key and modification time, so async loads do not
-  // retry them on every rebuild.
+  std::list<std::string> recent;
+  std::unordered_map<std::string, Entry> entries;
+  std::size_t bytes = 0;
+  // Bound missing-file metadata independently from retained pixels.
   std::unordered_map<std::string, std::filesystem::file_time_type> failed;
 };
 
 DecodeCache& decode_cache() {
+  // Ensure the cache outlives Loader, which may write it while joining.
   static DecodeCache cache;
   return cache;
 }
 
+std::shared_ptr<DecodedImage> remove_entry(DecodeCache& cache, decltype(DecodeCache::entries)::iterator found) {
+  auto retired = std::move(found->second.image);
+  cache.bytes -= found->second.bytes;
+  cache.recent.erase(found->second.recent);
+  cache.entries.erase(found);
+  return retired;
+}
+
 std::shared_ptr<DecodedImage> cached_image(const std::string& key, std::filesystem::file_time_type modified) {
   DecodeCache& cache = decode_cache();
+  std::shared_ptr<DecodedImage> stale;
   std::lock_guard _(cache.mutex);
   const auto found = cache.entries.find(key);
-  if (found != cache.entries.end() && found->second->modified == modified) return found->second;
-  return nullptr;
+  if (found == cache.entries.end()) return {};
+  if (found->second.image->modified != modified) {
+    stale = remove_entry(cache, found);
+    return {};
+  }
+  cache.recent.splice(cache.recent.end(), cache.recent, found->second.recent);
+  return found->second.image;
+}
+
+std::shared_ptr<DecodedImage> retain_image(const std::string& key, const std::shared_ptr<DecodedImage>& image,
+                                           int target_width = 0, int target_height = 0) {
+  auto stored = compact_image(image, target_width, target_height);
+  if (!stored) return {};
+  const std::size_t bytes = retained_bytes(*stored) + 2 * key.size();
+  if (bytes > decoded_budget) return {};
+  // An older decode may finish after a replacement was already cached.
+  // Never evict that replacement just to install this stale decode.
+  DecodeCache& cache = decode_cache();
+  std::vector<std::shared_ptr<DecodedImage>> retired;
+  std::lock_guard _(cache.mutex);
+  if (const auto found = cache.entries.find(key); found != cache.entries.end()) {
+    if (found->second.image->modified != stored->modified) return stored;
+    cache.recent.splice(cache.recent.end(), cache.recent, found->second.recent);
+    return found->second.image;
+  }
+  while (cache.bytes > decoded_budget - bytes)
+    retired.push_back(remove_entry(cache, cache.entries.find(cache.recent.front())));
+  cache.recent.push_back(key);
+  cache.entries.emplace(key, DecodeCache::Entry{stored, bytes, std::prev(cache.recent.end())});
+  cache.bytes += bytes;
+  cache.failed.erase(key);
+  return stored;
 }
 
 // ---------------------------------------------------------------------------
 // Optional on-disk decode cache, gated behind the VW_IMAGE_CACHE environment
-// variable. Stored as: magic "VWIM", version, width, height, deep flag, pixel
-// data (4 or 8 bytes per pixel), delays count + data, loops. Mips are rebuilt
-// on load. Only single-frame images are cached (animated frames re-decode).
+// variable. Stores source mtime and native dimensions, plus the largest
+// retained level. Smaller levels are rebuilt on load. Animation frames are
+// not persisted.
 
 bool disk_cache_enabled() {
   const char* value = std::getenv("VW_IMAGE_CACHE");
@@ -286,78 +410,92 @@ std::string hash_key(const std::string& text) {
   return out;
 }
 
-std::optional<detail::DecodedRaster> read_disk_cache(const std::filesystem::path& path) {
+std::shared_ptr<DecodedImage> read_disk_cache(
+    const std::filesystem::path& path, std::filesystem::file_time_type modified) {
   std::ifstream file(path, std::ios::binary);
-  if (!file) return std::nullopt;
+  if (!file) return {};
   char magic[4];
-  if (!file.read(magic, 4) || std::memcmp(magic, "VWIM", 4) != 0) return std::nullopt;
+  if (!file.read(magic, 4) || std::memcmp(magic, "VWIM", 4) != 0) return {};
+  const auto read = [&](auto& value) {
+    return static_cast<bool>(file.read(reinterpret_cast<char*>(&value), sizeof(value)));
+  };
   std::uint32_t version = 0;
-  if (!file.read(reinterpret_cast<char*>(&version), 4) || version != 1) return std::nullopt;
-  std::int32_t width = 0, height = 0;
+  std::int64_t timestamp = 0;
+  std::int32_t width = 0, height = 0, level_width = 0, level_height = 0;
   std::uint8_t deep = 0;
-  if (!file.read(reinterpret_cast<char*>(&width), 4) || !file.read(reinterpret_cast<char*>(&height), 4) ||
-      !file.read(reinterpret_cast<char*>(&deep), 1))
-    return std::nullopt;
-  if (width <= 0 || height <= 0) return std::nullopt;
-  detail::DecodedRaster image;
-  image.width = static_cast<int>(width);
-  image.height = static_cast<int>(height);
-  const std::size_t pixels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-  if (deep != 0) {
-    image.rgba16.assign(pixels, 0);
-    file.read(reinterpret_cast<char*>(image.rgba16.data()), pixels * sizeof(std::uint64_t));
-  } else {
-    image.rgba.assign(pixels, 0);
-    file.read(reinterpret_cast<char*>(image.rgba.data()), pixels * sizeof(std::uint32_t));
+  if (!read(version) || version != 2 || !read(timestamp) ||
+      timestamp != modified.time_since_epoch().count() || !read(width) || !read(height) ||
+      !read(level_width) || !read(level_height) || !read(deep)) return {};
+  if (width <= 0 || height <= 0 || level_width <= 0 || level_height <= 0 || deep > 1 ||
+      width > (1 << 24) || height > (1 << 24) || static_cast<std::uint64_t>(width) * height > (1ULL << 28) ||
+      static_cast<std::uint64_t>(level_width) * level_height > decoded_entry_budget / (deep ? 8 : 4))
+    return {};
+  // Reject impossible mip geometries before allocating.
+  int mip_width = width, mip_height = height;
+  while ((mip_width != level_width || mip_height != level_height) && (mip_width > 64 || mip_height > 64)) {
+    mip_width = (mip_width + 1) / 2;
+    mip_height = (mip_height + 1) / 2;
   }
-  if (!file) return std::nullopt;
-  std::uint32_t delays_count = 0;
-  if (!file.read(reinterpret_cast<char*>(&delays_count), 4)) return std::nullopt;
-  image.delays_ms.resize(delays_count);
-  if (delays_count > 0 &&
-      !file.read(reinterpret_cast<char*>(image.delays_ms.data()), delays_count * sizeof(int)))
-    return std::nullopt;
-  std::int32_t loops = 0;
-  if (!file.read(reinterpret_cast<char*>(&loops), 4)) return std::nullopt;
-  image.loops = loops;
+  if (mip_width != level_width || mip_height != level_height) return {};
+  const auto pixels = static_cast<std::size_t>(level_width) * level_height;
+  constexpr std::size_t header = 4 + 4 + 8 + 4 * 4 + 1;
+  std::error_code error;
+  const auto bytes = std::filesystem::file_size(path, error);
+  if (error || bytes != header + pixels * (deep ? 8 : 4)) return {};
+  Level largest{level_width, level_height, {}, {}};
+  if (deep) {
+    std::vector<std::uint64_t> data(pixels);
+    if (!file.read(reinterpret_cast<char*>(data.data()), pixels * sizeof(data[0]))) return {};
+    largest.rgba16 = std::make_shared<const std::vector<std::uint64_t>>(std::move(data));
+  } else {
+    std::vector<std::uint32_t> data(pixels);
+    if (!file.read(reinterpret_cast<char*>(data.data()), pixels * sizeof(data[0]))) return {};
+    largest.rgba = std::make_shared<const std::vector<std::uint32_t>>(std::move(data));
+  }
+  auto image = std::make_shared<DecodedImage>();
+  image->modified = modified;
+  image->width = width;
+  image->height = height;
+  image->mips = build_mips(largest);
+  if (width == level_width && height == level_height) {
+    image->rgba = std::move(largest.rgba);
+    image->rgba16 = std::move(largest.rgba16);
+  } else {
+    image->mips.insert(image->mips.begin(), std::move(largest));
+  }
   return image;
 }
 
-bool write_disk_cache(const std::filesystem::path& path, const detail::DecodedRaster& image) {
-  const std::size_t pixels = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height);
-  const bool deep = image.deep();
+bool write_disk_cache(const std::filesystem::path& path, const DecodedImage& image) {
+  const Level level = image.rgba || image.rgba16
+      ? Level{image.width, image.height, image.rgba, image.rgba16} : image.mips.front();
+  const auto pixels = static_cast<std::size_t>(level.width) * level.height;
   const std::string temporary = path.string() + ".tmp." + std::to_string(getpid());
   std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
   if (!file) return false;
-  const char magic[4] = {'V', 'W', 'I', 'M'};
-  const std::uint32_t version = 1;
-  file.write(magic, 4);
-  file.write(reinterpret_cast<const char*>(&version), 4);
-  const std::int32_t width = image.width, height = image.height;
-  const std::uint8_t deep_flag = deep ? 1 : 0;
-  file.write(reinterpret_cast<const char*>(&width), 4);
-  file.write(reinterpret_cast<const char*>(&height), 4);
-  file.write(reinterpret_cast<const char*>(&deep_flag), 1);
-  if (deep)
-    file.write(reinterpret_cast<const char*>(image.rgba16.data()), pixels * sizeof(std::uint64_t));
+  const auto write = [&](const auto& value) {
+    file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  file.write("VWIM", 4);
+  write(std::uint32_t{2});
+  write(static_cast<std::int64_t>(image.modified.time_since_epoch().count()));
+  write(static_cast<std::int32_t>(image.width));
+  write(static_cast<std::int32_t>(image.height));
+  write(static_cast<std::int32_t>(level.width));
+  write(static_cast<std::int32_t>(level.height));
+  write(static_cast<std::uint8_t>(level.rgba16 ? 1 : 0));
+  if (level.rgba16)
+    file.write(reinterpret_cast<const char*>(level.rgba16->data()), pixels * sizeof(std::uint64_t));
   else
-    file.write(reinterpret_cast<const char*>(image.rgba.data()), pixels * sizeof(std::uint32_t));
-  const std::uint32_t delays_count = static_cast<std::uint32_t>(image.delays_ms.size());
-  file.write(reinterpret_cast<const char*>(&delays_count), 4);
-  if (delays_count > 0)
-    file.write(reinterpret_cast<const char*>(image.delays_ms.data()), delays_count * sizeof(int));
-  const std::int32_t loops = image.loops;
-  file.write(reinterpret_cast<const char*>(&loops), 4);
-  if (!file.flush()) {
-    std::error_code error;
+    file.write(reinterpret_cast<const char*>(level.rgba->data()), pixels * sizeof(std::uint32_t));
+  file.close();
+  std::error_code error;
+  if (file) std::filesystem::rename(temporary, path, error);
+  if (!file || error) {
     std::filesystem::remove(temporary, error);
     return false;
   }
-  file.close();
-  std::error_code error;
-  std::filesystem::rename(temporary, path, error);
-  if (error) std::filesystem::remove(temporary, error);
-  return !error;
+  return true;
 }
 
 // The source region `crop`, area-averaged down to target_width x
@@ -402,34 +540,31 @@ std::vector<Pixel> resample(const std::vector<Pixel>& source, int source_width, 
 
 std::shared_ptr<DecodedImage> decode_image(const std::filesystem::path& path,
                                             float requested_width, float requested_height,
-                                            std::uint32_t max_width = 0, std::uint32_t max_height = 0) {
+                                            std::uint32_t max_width = 0, std::uint32_t max_height = 0, bool retain = true,
+                                            bool prefer_exact = false) {
   const bool svg = is_svg(path);
   const int target_width = target_dimension(requested_width);
   const int target_height = target_dimension(requested_height);
-  const std::string key = decode_key(path, target_width, target_height);
+  std::string key = decode_key(path, target_width, target_height);
+  if (!svg && (max_width || max_height))
+    key += "\x1f" + std::to_string(max_width) + "x" + std::to_string(max_height);
   const auto modified = std::filesystem::last_write_time(path);
-  if (auto found = cached_image(key, modified)) return found;
+  if (retain) {
+    if (auto found = cached_image(key, modified)) return found;
+    if (!svg && !max_width && !max_height && (target_width || target_height))
+      if (auto natural = cached_image(decode_key(path, 0, 0), modified)) return natural;
+  }
 
-  // On-disk cache: skip the decode entirely when a matching file exists.
-  if (disk_cache_enabled()) {
+  // The cache payload is stamped with the source revision. Incompatible
+  // or outdated payloads are ordinary misses and overwritten on success.
+  std::filesystem::path disk_file;
+  if (retain && disk_cache_enabled()) {
     const std::string dir = cache_dir();
     if (!dir.empty()) {
-      const std::filesystem::path cached = dir + '/' + hash_key(key) + ".vwi";
-      if (auto raster = read_disk_cache(cached)) {
-        auto decoded = std::make_shared<DecodedImage>();
-        decoded->modified = modified;
-        decoded->width = raster->width;
-        decoded->height = raster->height;
-        if (raster->deep())
-          decoded->rgba16 = std::make_shared<const std::vector<std::uint64_t>>(std::move(raster->rgba16));
-        else
-          decoded->rgba = std::make_shared<const std::vector<std::uint32_t>>(std::move(raster->rgba));
-        decoded->delays_ms = std::move(raster->delays_ms);
-        decoded->loops = raster->loops;
-        decoded->mips = build_mips({decoded->width, decoded->height, decoded->rgba, decoded->rgba16});
-        std::lock_guard _(decode_cache().mutex);
-        decode_cache().entries[key] = decoded;
-        return decoded;
+      disk_file = dir + '/' + hash_key(key) + ".vwi";
+      if (auto decoded = read_disk_cache(disk_file, modified)) {
+        auto stored = retain_image(key, decoded);
+        return (prefer_exact || !stored) ? decoded : stored;
       }
     }
   }
@@ -449,7 +584,10 @@ std::shared_ptr<DecodedImage> decode_image(const std::filesystem::path& path,
     }
   } catch (...) {
     std::lock_guard _(cache.mutex);
-    cache.failed[key] = modified;
+    if (retain) {
+      if (cache.failed.size() >= 256) cache.failed.erase(cache.failed.begin());
+      cache.failed[key] = modified;
+    }
     throw;
   }
   auto decoded = std::make_shared<DecodedImage>();
@@ -459,25 +597,16 @@ std::shared_ptr<DecodedImage> decode_image(const std::filesystem::path& path,
   if (raster.deep()) decoded->rgba16 = std::make_shared<const std::vector<std::uint64_t>>(std::move(raster.rgba16));
   else decoded->rgba = std::make_shared<const std::vector<std::uint32_t>>(std::move(raster.rgba));
 
-  // Downscale straight out of the decoder when the source is larger than the
-  // requested maximum: a 4K wallpaper shown as a 176x110 carousel card never
-  // needs its full raster in memory. requested_width/requested_height act as
-  // the max bound when no explicit max_width/max_height are given.
-  std::uint32_t eff_max_w = max_width;
-  std::uint32_t eff_max_h = max_height;
-  if (eff_max_w == 0 && target_width > 0) eff_max_w = static_cast<std::uint32_t>(target_width);
-  if (eff_max_h == 0 && target_height > 0) eff_max_h = static_cast<std::uint32_t>(target_height);
-  const bool need_downscale =
-      (eff_max_w > 0 && decoded->width > static_cast<int>(eff_max_w)) ||
-      (eff_max_h > 0 && decoded->height > static_cast<int>(eff_max_h));
-  if (need_downscale) {
-    float scale = 1.0F;
-    if (eff_max_w > 0 && decoded->width > static_cast<int>(eff_max_w))
-      scale = std::min(scale, static_cast<float>(eff_max_w) / decoded->width);
-    if (eff_max_h > 0 && decoded->height > static_cast<int>(eff_max_h))
-      scale = std::min(scale, static_cast<float>(eff_max_h) / decoded->height);
-    const int new_width = std::max(1, static_cast<int>(std::round(decoded->width * scale)));
-    const int new_height = std::max(1, static_cast<int>(std::round(decoded->height * scale)));
+  // Explicit bounded bitmap loads may keep a smaller raster as their source;
+  // its key is separate. Scene images share the original geometry and mip
+  // chain across sizes, including cover crops and resize animations.
+  const auto width = static_cast<std::uint32_t>(decoded->width);
+  const auto height = static_cast<std::uint32_t>(decoded->height);
+  const float scale = std::min({1.0F, max_width ? static_cast<float>(max_width) / width : 1.0F,
+                              max_height ? static_cast<float>(max_height) / height : 1.0F});
+  if (scale < 1.0F) {
+    const int new_width = std::max(1, static_cast<int>(std::round(width * scale)));
+    const int new_height = std::max(1, static_cast<int>(std::round(height * scale)));
     Crop full{0, 0, decoded->width, decoded->height};
     if (decoded->rgba)
       decoded->rgba = std::make_shared<const std::vector<std::uint32_t>>(
@@ -487,8 +616,14 @@ std::shared_ptr<DecodedImage> decode_image(const std::filesystem::path& path,
           resample(*decoded->rgba16, decoded->width, full, new_width, new_height));
     decoded->width = new_width;
     decoded->height = new_height;
+    // A bounded bitmap load only uses the first frame; don't cache a mixed
+    // resolution animation under that key.
+    raster.next_frames.clear();
+    raster.delays_ms.clear();
+    raster.loops = 0;
   }
 
+  if (!retain) return decoded;
   decoded->mips = build_mips({decoded->width, decoded->height, decoded->rgba, decoded->rgba16});
   decoded->delays_ms = std::move(raster.delays_ms);
   decoded->loops = raster.loops;
@@ -501,42 +636,26 @@ std::shared_ptr<DecodedImage> decode_image(const std::filesystem::path& path,
     frame->mips = build_mips({frame->width, frame->height, frame->rgba, {}});
     decoded->frames.push_back(std::move(frame));
   }
-  // Huge photos keep only their smaller levels in the cache: a 100 MB decode
-  // would cost memory, while re-decoding on every new size made animated
-  // wallpaper cards stutter.
-  constexpr std::size_t retained_pixels = 16U * 1024U * 1024U;
-  std::shared_ptr<DecodedImage> stored = decoded;
-  if (static_cast<std::size_t>(raster.width) * static_cast<std::size_t>(raster.height) > retained_pixels) {
-    auto proxy = std::make_shared<DecodedImage>(*decoded);
-    proxy->rgba = {};
-    proxy->rgba16 = {};
-    stored = proxy;
-  }
-  std::lock_guard _(cache.mutex);
-  cache.entries[key] = stored;
-  cache.failed.erase(key);
-  // Optional on-disk cache: write the decoded pixels so a later run skips the
-  // decode. Single-frame images only.
-  if (disk_cache_enabled() && decoded->frames.empty() && (decoded->rgba || decoded->rgba16)) {
-    const std::string dir = cache_dir();
-    if (!dir.empty()) {
-      detail::DecodedRaster out_raster;
-      out_raster.width = decoded->width;
-      out_raster.height = decoded->height;
-      if (decoded->rgba)
-        out_raster.rgba = *decoded->rgba;
-      else if (decoded->rgba16)
-        out_raster.rgba16 = *decoded->rgba16;
-      out_raster.delays_ms = decoded->delays_ms;
-      out_raster.loops = decoded->loops;
-      const std::filesystem::path cached = dir + '/' + hash_key(key) + ".vwi";
-      // Fire and forget: a failed write never blocks the build.
-      std::thread([cached, raster = std::move(out_raster)]() mutable {
-        (void)write_disk_cache(cached, raster);
-      }).detach();
+  std::error_code stat_error;
+  if (std::filesystem::last_write_time(path, stat_error) != modified || stat_error)
+    return decoded;
+  const auto stored = retain_image(key, decoded, svg ? 0 : target_width, svg ? 0 : target_height);
+  // Preserve the optional persistent still cache. A single background writer
+  // holds a shared raster, not an extra full copy, and never holds the mutex.
+  if (!disk_file.empty() && stored && stored->frames.empty() && (stored->rgba || stored->rgba16 || !stored->mips.empty())) {
+    static std::atomic_flag disk_writer;
+    if (!disk_writer.test_and_set()) {
+      try {
+        std::thread([disk_file, stored] {
+          try { (void)write_disk_cache(disk_file, *stored); } catch (...) {}
+          disk_writer.clear();
+        }).detach();
+      } catch (...) {
+        disk_writer.clear();
+      }
     }
   }
-  return decoded;
+  return (prefer_exact || !stored) ? decoded : stored;
 }
 
 bool failed_before(const std::string& key, std::filesystem::file_time_type modified) {
@@ -550,7 +669,7 @@ bool failed_before(const std::string& key, std::filesystem::file_time_type modif
 // event fd readable.
 class Loader {
  public:
-  Loader() : event_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+  Loader() : event_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) { (void)decode_cache(); }
   ~Loader() {
     {
       std::lock_guard _(mutex_);
@@ -646,7 +765,8 @@ std::vector<std::pair<std::string, Fitted>>& fitted_cache() {
 
 // Crops and downscales `source` to width x height the way `fit` asks.
 // One omitted dimension preserves the aspect ratio; both keep natural size.
-Fitted fit_image(const DecodedImage& source_image, float width, float height, ImageFit fit) {
+Fitted fit_image(const DecodedImage& source_image, float width, float height, ImageFit fit,
+                 bool* insufficient = nullptr) {
   const DecodedImage* source = &source_image;
   if (source->width > 0 && source->height > 0) {
     if (width > 0 && height <= 0)
@@ -661,6 +781,11 @@ Fitted fit_image(const DecodedImage& source_image, float width, float height, Im
   levels.insert(levels.end(), source->mips.begin(), source->mips.end());
   if (levels.empty()) throw std::runtime_error("image has no pixels");
   const Level& largest = levels.front();
+  const bool proxy = !source->rgba && !source->rgba16;
+  if (insufficient && proxy && !sized) {
+    *insufficient = true;
+    return {};
+  }
   std::uint32_t source_width = static_cast<std::uint32_t>(largest.width);
   std::uint32_t source_height = static_cast<std::uint32_t>(largest.height);
   Pixels pixels = largest.rgba;
@@ -694,6 +819,14 @@ Fitted fit_image(const DecodedImage& source_image, float width, float height, Im
       scaled.height = std::min(scaled.height, level.height - scaled.y);
       return scaled;
     };
+    if (insufficient && proxy) {
+      const auto available = crop_in(largest);
+      if (available.width < std::min(target_width, crop.width) ||
+          available.height < std::min(target_height, crop.height)) {
+        *insufficient = true;
+        return {};
+      }
+    }
     // The smallest level that still covers the target.
     const Level* level = &levels.front();
     for (const Level& candidate : levels) {
@@ -876,7 +1009,7 @@ std::pair<float, float> add_image(Scene& scene, const Bitmap& bitmap,
   const bool missing = found == cache.end();
   if (missing) {
     const DecodedImage source{static_cast<int>(bitmap.width), static_cast<int>(bitmap.height), {}, pixels,
-                              bitmap.rgba16, {}, {}, {}, 0};
+                              bitmap.rgba16, {}, {}, {}, 0, {}};
     if (cache.size() >= 16) cache.erase(cache.begin());
     cache.push_back({pixels, bitmap.rgba16, width, height, fit, fit_image(source, width, height, fit)});
   }
@@ -896,13 +1029,12 @@ std::pair<float, float> add_image(Scene& scene, const std::filesystem::path& pat
 const DecodedImage& playing_frame(const DecodedImage& image) {
   if (image.frames.empty() || image.delays_ms.size() != image.frames.size() + 1) return image;
   static std::mutex mutex;
-  static std::unordered_map<const DecodedImage*, std::chrono::steady_clock::time_point> started;
   const auto now = animation_time();
   std::chrono::steady_clock::time_point start;
   {
     std::lock_guard _(mutex);
-    if (started.size() > 256) started.clear();
-    start = started.try_emplace(&image, now).first->second;
+    if (!image.started) image.started = now;
+    start = *image.started;
   }
   long long total = 0;
   for (const int delay : image.delays_ms) total += delay;
@@ -929,7 +1061,8 @@ bool add_image(Scene& scene, const std::filesystem::path& path, float width, flo
     const auto modified = std::filesystem::last_write_time(path);
     const int target_width = target_dimension(width), target_height = target_dimension(height);
     const std::string key = decode_key(path, target_width, target_height);
-    if (!cached_image(key, modified) && !failed_before(key, modified)) {
+    if (!cached_image(key, modified) && (is_svg(path) || !cached_image(decode_key(path, 0, 0), modified)) &&
+        !failed_before(key, modified)) {
       loader().enqueue(path, target_width, target_height);
       if (size != nullptr) *size = {std::max(0.0F, width), std::max(0.0F, height)};
       return false;
@@ -955,7 +1088,10 @@ bool add_image(Scene& scene, const std::filesystem::path& path, float width, flo
       if (entry_key == key) return push(fitted);
   }
 
-  const Fitted fitted = fit_image(*decode_image(path, width, height), width, height, fit);
+  bool insufficient = false;
+  auto fitted = fit_image(*decode_image(path, width, height, 0, 0, true, true), width, height, fit, &insufficient);
+  if (insufficient)
+    fitted = fit_image(*decode_image(path, width, height, 0, 0, false), width, height, fit);
   if (sized) {
     std::lock_guard _(fitted_mutex);
     auto& cache = fitted_cache();
@@ -970,16 +1106,20 @@ std::optional<Bitmap> load_image(const std::filesystem::path& path, std::uint32_
   try {
     std::shared_ptr<const DecodedImage> decoded;
     if (is_svg(path)) {
-      decoded = decode_image(path, static_cast<float>(max_width), static_cast<float>(max_height));
+      decoded = decode_image(path, static_cast<float>(max_width), static_cast<float>(max_height), 0, 0, true, true);
     } else {
-      decoded = decode_image(path, 0, 0, max_width, max_height);
+      decoded = decode_image(path, 0, 0, max_width, max_height, true, true);
     }
     float width = static_cast<float>(decoded->width), height = static_cast<float>(decoded->height);
     const float scale = std::min({1.0F, max_width > 0 ? static_cast<float>(max_width) / width : 1.0F,
                                   max_height > 0 ? static_cast<float>(max_height) / height : 1.0F});
     width = std::max(1.0F, std::round(width * scale));
     height = std::max(1.0F, std::round(height * scale));
-    const Fitted fitted = fit_image(*decoded, width, height, ImageFit::stretch);
+    bool insufficient = false;
+    auto fitted = fit_image(*decoded, width, height, ImageFit::stretch, &insufficient);
+    if (insufficient)
+      fitted = fit_image(*decode_image(path, static_cast<float>(max_width), static_cast<float>(max_height),
+                                       max_width, max_height, false), width, height, ImageFit::stretch);
     return Bitmap{fitted.pixel_width, fitted.pixel_height, fitted.pixels, fitted.deep};
   } catch (const std::exception& error) {
     if (reason != nullptr) *reason = error.what();
