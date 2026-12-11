@@ -461,16 +461,21 @@ std::shared_ptr<DecodedImage> decode_image(const std::filesystem::path& path,
 
   // Downscale straight out of the decoder when the source is larger than the
   // requested maximum: a 4K wallpaper shown as a 176x110 carousel card never
-  // needs its full raster in memory.
+  // needs its full raster in memory. requested_width/requested_height act as
+  // the max bound when no explicit max_width/max_height are given.
+  std::uint32_t eff_max_w = max_width;
+  std::uint32_t eff_max_h = max_height;
+  if (eff_max_w == 0 && target_width > 0) eff_max_w = static_cast<std::uint32_t>(target_width);
+  if (eff_max_h == 0 && target_height > 0) eff_max_h = static_cast<std::uint32_t>(target_height);
   const bool need_downscale =
-      (max_width > 0 && decoded->width > static_cast<int>(max_width)) ||
-      (max_height > 0 && decoded->height > static_cast<int>(max_height));
+      (eff_max_w > 0 && decoded->width > static_cast<int>(eff_max_w)) ||
+      (eff_max_h > 0 && decoded->height > static_cast<int>(eff_max_h));
   if (need_downscale) {
     float scale = 1.0F;
-    if (max_width > 0 && decoded->width > static_cast<int>(max_width))
-      scale = std::min(scale, static_cast<float>(max_width) / decoded->width);
-    if (max_height > 0 && decoded->height > static_cast<int>(max_height))
-      scale = std::min(scale, static_cast<float>(max_height) / decoded->height);
+    if (eff_max_w > 0 && decoded->width > static_cast<int>(eff_max_w))
+      scale = std::min(scale, static_cast<float>(eff_max_w) / decoded->width);
+    if (eff_max_h > 0 && decoded->height > static_cast<int>(eff_max_h))
+      scale = std::min(scale, static_cast<float>(eff_max_h) / decoded->height);
     const int new_width = std::max(1, static_cast<int>(std::round(decoded->width * scale)));
     const int new_height = std::max(1, static_cast<int>(std::round(decoded->height * scale)));
     Crop full{0, 0, decoded->width, decoded->height};
