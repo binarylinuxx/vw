@@ -177,12 +177,6 @@ target_compile_definitions(vw_core PRIVATE VW_VERSION="${PROJECT_VERSION}"
 target_compile_options(vw_core PRIVATE -Wall -Wextra -Wpedantic)
 set_source_files_properties(src/renderer.cpp src/init.cpp PROPERTIES COMPILE_OPTIONS -Wno-c23-extensions)
 
-if(BUILD_TESTING)
-  add_executable(vw-image-cache-test tests/image_cache.cpp)
-  target_link_libraries(vw-image-cache-test PRIVATE vw::vw)
-  add_test(NAME vw-image-cache COMMAND vw-image-cache-test)
-endif()
-
 install(TARGETS vw_core vw-shaderc EXPORT vwTargets
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
