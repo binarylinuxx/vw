@@ -22,6 +22,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <linux/input-event-codes.h>
 #include <chrono>
 #include <cmath>
 #include <poll.h>
@@ -168,6 +169,46 @@ bool interaction_contains(const Interaction& interaction, double x, double y) {
     return false;
   return x >= interaction.x && x < interaction.x + interaction.width &&
          y >= interaction.y && y < interaction.y + interaction.height;
+}
+
+// The compositor may not have sent wl_pointer.leave yet when a scene
+// withdraws its input region during a closing animation.
+bool scene_accepts_pointer(const Scene& scene, double x, double y) {
+  if (!scene.accepts_input) return false;
+  if (!scene.selective_input) return true;
+  return std::ranges::any_of(scene.input_regions, [x, y](const auto& region) {
+    return x >= region[0] && y >= region[1] &&
+           x < double(region[0]) + region[2] && y < double(region[1]) + region[3];
+  });
+}
+
+// Keep an existing hover only while the same control is still under the
+// pointer. No synthetic enters: newly exposed controls wait for input.
+// A null survivor scene means that the entire surface is being retired.
+bool reconcile_hover(const Scene& previous, Scene* next, bool inside_surface, double x, double y) {
+  const bool active = next && inside_surface && scene_accepts_pointer(*next, x, y);
+  bool changed = false;
+  for (std::size_t index = 0; index < previous.interactions.size(); ++index) {
+    const auto& old = previous.interactions[index];
+    if (!old.pointer_inside || !old.on_hover) continue;
+    Interaction* survivor = nullptr;
+    if (active && !old.hover_key.empty()) {
+      const auto match = std::ranges::find_if(next->interactions, [&](const Interaction& item) {
+        return item.on_hover && item.hover_key == old.hover_key;
+      });
+      if (match != next->interactions.end()) survivor = &*match;
+    } else if (active && index < next->interactions.size()) {
+      auto& candidate = next->interactions[index];
+      if (candidate.on_hover && candidate.hover_key.empty()) survivor = &candidate;
+    }
+    if (survivor && survivor->enabled && interaction_contains(*survivor, x, y)) {
+      survivor->pointer_inside = true;
+    } else {
+      invoke(old.on_hover, "hover", false);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 }  // namespace
@@ -593,7 +634,7 @@ void WaylandWidget::create_pointer() {
     bool finger = false;
     void enter(client::Proxy&, std::uint32_t serial, client::Proxy* surface, double x, double y) {
       if (surface != nullptr) widget->role_->pointer_enter(surface->id);
-      // Every surface of ours shows a cursor, lock surfaces included.
+      // Each enter supplies the serial for this surface’s cursor requests.
       widget->pointer_serial_ = serial;
       widget->cursor_shape_ = 0;
       if (surface != widget->surface_) {
@@ -776,7 +817,7 @@ void WaylandWidget::pointer_motion(double x, double y) {
     for (const TextField& field : scene_.text_fields) {
       if (field.id != text_drag_id_) continue;
       const std::size_t caret =
-          caret_at(field, scene_.interactions[field.interaction], x);
+          caret_at(field, scene_.interactions[field.interaction], x, y);
       if (caret != field.state->caret) {
         field.state->caret = caret;
         drag_refresh_pending_ = true;
@@ -784,9 +825,10 @@ void WaylandWidget::pointer_motion(double x, double y) {
       break;
     }
   }
+  const bool active = pointer_inside_ && scene_accepts_pointer(scene_, x, y);
   int next = -1;
   for (std::size_t interaction_index = scene_.interactions.size();
-       pointer_inside_ && interaction_index > 0; --interaction_index) {
+       active && interaction_index > 0; --interaction_index) {
     const Interaction& interaction = scene_.interactions[interaction_index - 1];
     if (!interaction.enabled) continue;
     if (interaction_contains(interaction, x, y)) {
@@ -823,7 +865,7 @@ void WaylandWidget::pointer_motion(double x, double y) {
   std::vector<std::pair<HoverHandler, bool>> crossings;
   for (Interaction& interaction : scene_.interactions) {
     if (!interaction.on_hover) continue;
-    const bool inside = pointer_inside_ && interaction_contains(interaction, x, y);
+    const bool inside = active && interaction.enabled && interaction_contains(interaction, x, y);
     if (inside == interaction.pointer_inside) continue;
     interaction.pointer_inside = inside;
     crossings.emplace_back(interaction.on_hover, inside);
@@ -850,7 +892,18 @@ void WaylandWidget::pointer_motion(double x, double y) {
 }
 
 void WaylandWidget::set_cursor(std::uint32_t shape) {
-  if (cursor_device_ == nullptr || pointer_serial_ == 0 || shape == cursor_shape_) return;
+  if (pointer_ == nullptr || pointer_serial_ == 0) return;
+  if (scene_.session_lock && scene_.lock_hide_cursor) {
+    // Core Wayland: a null surface hides the pointer. This works even
+    // without wp_cursor_shape_manager and never changes other clients.
+    constexpr auto hidden = ~std::uint32_t{0};
+    if (cursor_shape_ != hidden) {
+      generated::wl_pointer_set_cursor(*display_, pointer_->id, pointer_serial_, nullptr, 0, 0);
+      cursor_shape_ = hidden;
+    }
+    return;
+  }
+  if (cursor_device_ == nullptr || shape == cursor_shape_) return;
   cursor_shape_ = shape;
   generated::wp_cursor_shape_device_v1_set_shape(*display_, cursor_device_->id, pointer_serial_, shape);
 }
@@ -1117,11 +1170,17 @@ void WaylandWidget::apply_text_input() {
     return text.size();
   };
   if (pending.commit && !pending.commit->empty()) {
-    // One line, as typing and pasting give.
     std::string line;
-    for (const char character : *pending.commit)
-      if (character == '\n' || character == '\r' || character == '\t') line += ' ';
-      else if (static_cast<unsigned char>(character) >= 0x20U && character != 0x7f) line += character;
+    const auto& input=*pending.commit;
+    for (std::size_t i=0;i<input.size();++i) {
+      const auto c=static_cast<unsigned char>(input[i]);
+      if (c=='\r' && field->multiline) {
+        if (i+1<input.size() && input[i+1]=='\n') ++i;
+        line+='\n';
+      } else if (c=='\n' || c=='\r' || c=='\t') {
+        line+=field->multiline?static_cast<char>(c):' ';
+      } else if (c>=0x20U && c!=0x7f) line+=static_cast<char>(c);
+    }
     insert(line);
     changed = true;
   }
@@ -1133,6 +1192,9 @@ void WaylandWidget::apply_text_input() {
     if (pending.preedit_cursor >= 0)
       state.caret = start + std::min<std::size_t>(static_cast<std::size_t>(pending.preedit_cursor), length);
     changed = true;
+  }
+  if (changed && field->multiline) {
+    state.visual_line.reset(); state.vertical_x.reset(); state.reveal_caret=true;
   }
   if (!changed) return;
   text_input_changed_ = true;
@@ -1188,9 +1250,17 @@ void WaylandWidget::sync_text_input() {
   for (const auto& [offset, x] : field->layout.stops)
     if (offset == state.caret) caret_x = x;
   const Interaction& box = scene_.interactions[field->interaction];
-  const auto x = static_cast<std::int32_t>(box.x + field->layout.padding + caret_x - state.scroll);
-  const auto y = static_cast<std::int32_t>(box.y);
-  const auto height = static_cast<std::int32_t>(box.height);
+  float caret_y=box.y, caret_h=box.height;
+  if (field->multiline && !field->layout.lines.empty()) {
+    const auto row=field->layout.line_at(state.caret,state.visual_line);
+    caret_x=field->layout.lines[row].x(state.caret);
+    caret_h=field->layout.line_height;
+    caret_y=std::clamp(box.y+field->layout.top+row*caret_h-state.scroll_y,
+                       box.y,std::max(box.y,box.y+box.height-caret_h));
+  }
+  const auto x = static_cast<std::int32_t>(box.x + field->layout.padding + caret_x - (field->multiline?0.f:state.scroll));
+  const auto y = static_cast<std::int32_t>(caret_y);
+  const auto height = static_cast<std::int32_t>(caret_h);
   const std::string sent = std::format("{}|{}|{}|{}|{}|{}|{}", surrounding, cursor, anchor, hidden, x, y, height);
   if (text_input_enabled_ && sent == text_input_sent_) return;
   if (!text_input_enabled_) {
@@ -1276,7 +1346,24 @@ void WaylandWidget::pointer_button(std::uint32_t button, std::uint32_t state) {
 }
 
 std::size_t WaylandWidget::caret_at(const TextField& field, const Interaction& interaction,
-                                    double x) const {
+                                    double x, double y) const {
+  if (field.multiline && !field.layout.lines.empty()) {
+    const auto& layout=field.layout;
+    const auto row=static_cast<std::size_t>(std::clamp(
+        std::floor((y-interaction.y-layout.top+field.state->scroll_y)/layout.line_height),
+        0.0,static_cast<double>(layout.lines.size()-1)));
+    field.state->visual_line=row;
+    field.state->vertical_x.reset();
+    field.state->reveal_caret=true;
+    const auto& line=layout.lines[row];
+    const double local=x-interaction.x-layout.padding;
+    auto nearest=line.start;
+    double best=std::numeric_limits<double>::infinity();
+    for (const auto& [offset,pos]:line.stops) {
+      if (std::abs(pos-local)<best) { best=std::abs(pos-local); nearest=offset; }
+    }
+    return nearest;
+  }
   const double local = x - (interaction.x + field.layout.padding) + field.state->scroll;
   std::size_t nearest = field.state->caret;
   double best = std::numeric_limits<double>::infinity();
@@ -1303,7 +1390,7 @@ void WaylandWidget::text_pointer_press(std::size_t interaction_index) {
   }
   TextFieldState& state = *field.state;
   state.focused = true;
-  const std::size_t offset = caret_at(field, interaction, pointer_x_);
+  const std::size_t offset = caret_at(field, interaction, pointer_x_, pointer_y_);
   // One click places the caret and starts a drag selection, two select a
   // word, three select everything.
   const auto now = std::chrono::steady_clock::now();
@@ -1395,9 +1482,27 @@ void WaylandWidget::refresh_scene(bool input) {
     set_surface_size({configured_width_, configured_height_});
     Scene next = source_->build();
     // A layer surface stays on its output; another output is a new surface.
-    if (!next.mapped || roles::kind(next) != roles::kind(scene_) || next.output != scene_.output) {
+    const auto can_reload = [&](const Scene& candidate) {
+      return candidate.mapped && roles::kind(candidate) == roles::kind(scene_) &&
+             candidate.output == scene_.output;
+    };
+    if (!can_reload(next)) {
+      (void)reconcile_hover(scene_, nullptr, false, 0, 0);
       retired_ = true;
       return;
+    }
+    if (reconcile_hover(scene_, &next, pointer_inside_, pointer_x_, pointer_y_)) {
+      // Hover effects are drawn by application code. Paint from the state
+      // after leave, not the pre-callback copy that started this rebuild.
+      Scene after_leave = source_->build();
+      if (!can_reload(after_leave)) {
+        (void)reconcile_hover(next, nullptr, false, 0, 0);
+        retired_ = true;
+        return;
+      }
+      if (reconcile_hover(next, &after_leave, pointer_inside_, pointer_x_, pointer_y_))
+        after_leave.animating = true;
+      next = std::move(after_leave);
     }
     // Rebuilds often change nothing visible (a service event, a clock that
     // has not ticked over): adopt the scene for its handlers, skip the frame.
@@ -1460,6 +1565,31 @@ void WaylandWidget::keyboard_key(std::uint32_t key, bool repeat) {
   const bool ctrl = active(XKB_MOD_NAME_CTRL);
   const bool alt = active(XKB_MOD_NAME_ALT);
   const bool shift = active(XKB_MOD_NAME_SHIFT);
+  // Text keeps the active layout. For Ctrl+letter editing commands, use the
+  // same key in the configured Latin layout, or its evdev position when
+  // the keymap only contains a non-Latin layout.
+  auto shortcut = xkb_keysym_to_lower(symbol);
+  const auto latin = [](xkb_keysym_t sym) { return sym >= XKB_KEY_a && sym <= XKB_KEY_z; };
+  if (ctrl && !latin(shortcut)) {
+    auto* keymap = keyboard_state_->keymap;
+    if (keymap != nullptr) {
+      const auto count = xkb_keymap_num_layouts_for_key(keymap, key + 8U);
+      for (xkb_layout_index_t group = 0; group < count; ++group) {
+        const xkb_keysym_t* syms = nullptr;
+        if (xkb_keymap_key_get_syms_by_level(keymap, key + 8U, group, 0, &syms) == 1) {
+          const auto candidate = xkb_keysym_to_lower(syms[0]);
+          if (latin(candidate)) { shortcut = candidate; break; }
+        }
+      }
+    }
+    if (!latin(shortcut)) switch (key) {
+      case KEY_A: shortcut = XKB_KEY_a; break;
+      case KEY_C: shortcut = XKB_KEY_c; break;
+      case KEY_V: shortcut = XKB_KEY_v; break;
+      case KEY_X: shortcut = XKB_KEY_x; break;
+      default: break;
+    }
+  }
   const auto continuation = [&value](std::size_t offset) {
     return offset < value.size() && (static_cast<unsigned char>(value[offset]) & 0xC0U) == 0x80U;
   };
@@ -1476,7 +1606,7 @@ void WaylandWidget::keyboard_key(std::uint32_t key, bool repeat) {
     return offset;
   };
   const auto space = [&value](std::size_t offset) {
-    return value[offset] == ' ' || value[offset] == '\t';
+    return value[offset] == ' ' || value[offset] == '\t' || value[offset] == '\n';
   };
   // Word motion skips the spaces next to the caret, then the word itself.
   const auto word_left = [&](std::size_t offset) {
@@ -1530,6 +1660,8 @@ void WaylandWidget::keyboard_key(std::uint32_t key, bool repeat) {
     }
     state.caret = to;
   };
+  bool vertical_move=false;
+  bool keep_affinity=false;
   const bool selecting = state.has_selection();
 
   bool changed = false;
@@ -1557,32 +1689,52 @@ void WaylandWidget::keyboard_key(std::uint32_t key, bool repeat) {
     move(!shift && selecting ? state.selection_end()
          : ctrl ? word_right(state.caret) : next(state.caret));
     moved = true;
-  } else if (symbol == XKB_KEY_Home || symbol == XKB_KEY_KP_Home) {
-    move(0);
+  } else if (field->multiline && !field->layout.lines.empty() &&
+             (symbol==XKB_KEY_Up || symbol==XKB_KEY_Down || symbol==XKB_KEY_KP_Up || symbol==XKB_KEY_KP_Down)) {
+    const auto& layout=field->layout;
+    const auto row=layout.line_at(state.caret,state.visual_line);
+    const bool up=symbol==XKB_KEY_Up || symbol==XKB_KEY_KP_Up;
+    const auto target=up?(row?row-1:0):std::min(row+1,layout.lines.size()-1);
+    const auto desired=state.vertical_x.value_or(layout.lines[row].x(state.caret));
+    const auto& line=layout.lines[target];
+    auto best=line.start; float distance=std::numeric_limits<float>::infinity();
+    for (const auto& [index,x]:line.stops) {
+      if (std::abs(x-desired)<distance) {distance=std::abs(x-desired);best=index;}
+    }
+    move(best); state.visual_line=target; state.vertical_x=desired;
+    moved=true; vertical_move=true; keep_affinity=true;
+  } else if (symbol == XKB_KEY_Home || symbol == XKB_KEY_KP_Home ||
+             symbol == XKB_KEY_End || symbol == XKB_KEY_KP_End) {
+    const bool home=symbol==XKB_KEY_Home || symbol==XKB_KEY_KP_Home;
+    if (field->multiline && !ctrl && !field->layout.lines.empty()) {
+      const auto row=field->layout.line_at(state.caret,state.visual_line);
+      const auto& line=field->layout.lines[row];
+      move(home?line.start:line.end); state.visual_line=row; keep_affinity=true;
+    } else move(home?0:value.size());
     moved = true;
-  } else if (symbol == XKB_KEY_End || symbol == XKB_KEY_KP_End) {
-    move(value.size());
-    moved = true;
-  } else if (ctrl && (symbol == XKB_KEY_a || symbol == XKB_KEY_A)) {
+  } else if (ctrl && shortcut == XKB_KEY_a) {
     state.anchor = 0;
     state.caret = value.size();
     moved = true;
-  } else if (ctrl && (symbol == XKB_KEY_c || symbol == XKB_KEY_C ||
-                      symbol == XKB_KEY_x || symbol == XKB_KEY_X)) {
+  } else if (ctrl && (shortcut == XKB_KEY_c || shortcut == XKB_KEY_x)) {
     // Passwords never reach the clipboard.
-    if (selecting && !field->password && !repeat) {
+    if (selecting && !field->password && !field->authenticate && !repeat) {
       copy_to_clipboard(value.substr(state.selection_start(),
                                      state.selection_end() - state.selection_start()));
-      if (symbol == XKB_KEY_x || symbol == XKB_KEY_X) changed = erase_selection();
+      if (shortcut == XKB_KEY_x) changed = erase_selection();
     }
-  } else if ((ctrl && (symbol == XKB_KEY_v || symbol == XKB_KEY_V)) ||
+  } else if ((ctrl && shortcut == XKB_KEY_v) ||
              (shift && symbol == XKB_KEY_Insert)) {
     if (const auto pasted = paste_from_clipboard()) {
-      // One line: line breaks become spaces, other control characters go.
       std::string line;
-      for (const char character : *pasted) {
-        if (character == '\n' || character == '\r' || character == '\t') line += ' ';
-        else if (static_cast<unsigned char>(character) >= 0x20U && character != 0x7f) line += character;
+      for (std::size_t i=0;i<pasted->size();++i) {
+        const auto c=static_cast<unsigned char>((*pasted)[i]);
+        if (c=='\r' && field->multiline) {
+          if (i+1<pasted->size() && (*pasted)[i+1]=='\n') ++i;
+          line+='\n';
+        } else if (c=='\n' || c=='\r' || c=='\t') {
+          line+=field->multiline?static_cast<char>(c):' ';
+        } else if (c>=0x20U && c!=0x7f) line+=static_cast<char>(c);
       }
       changed = insert(line);
     }
@@ -1610,7 +1762,9 @@ void WaylandWidget::keyboard_key(std::uint32_t key, bool repeat) {
     }
   } else if (symbol == XKB_KEY_Return || symbol == XKB_KEY_KP_Enter) {
     if (repeat) return;
-    if (field->authenticate) {
+    if (field->multiline && shift) {
+      changed=insert("\n");
+    } else if (field->authenticate) {
       const bool authenticated = session_authenticate(value);
       wipe();
       changed = true;
@@ -1632,6 +1786,11 @@ void WaylandWidget::keyboard_key(std::uint32_t key, bool repeat) {
     const int length = xkb_state_key_get_utf8(xkb, key + 8U, text.data(), text.size());
     if (length > 0 && static_cast<unsigned char>(text[0]) >= 0x20U && text[0] != 0x7f)
       changed = insert(std::string_view(text.data(), static_cast<std::size_t>(length)));
+  }
+  if (field->multiline && (changed || moved)) {
+    if (!keep_affinity || changed) state.visual_line.reset();
+    if (!vertical_move) state.vertical_x.reset();
+    state.reveal_caret=true;
   }
   if (changed && !field->authenticate) invoke(field->on_change, "change", field->state->value);
   if (changed || moved) refresh_scene();

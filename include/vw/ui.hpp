@@ -119,6 +119,7 @@ struct Input {
   // top of it (like QML's HoverHandler). The scene rebuilds afterwards, so
   // handlers can open and close hover popouts by changing state.
   HoverHandler on_hover;
+  std::string hover_key;
   // The pointer moved over the widget, the topmost one under it with
   // on_motion (loupes, crosshairs). Rebuilds at most once a frame.
   MotionHandler on_motion;
@@ -225,6 +226,7 @@ struct ImageProps {
   // curves first; rounded polygons need a few points per corner. It applies
   // on top of `radius`.
   std::vector<float> mask;
+  bool prepared_bitmap = false;
   Placement place;
   Input input;
 };
@@ -270,6 +272,9 @@ struct TextFieldProps {
   // Lock screens only: Enter checks the value with PAM.
   bool authenticate = false;
   bool autofocus = false;
+  // Optional wrapped editor. Enter submits, Shift+Enter inserts a newline.
+  // Never enabled for password or authentication fields.
+  bool multiline = false;
   std::size_t max_length = 4096;
   TextHandler on_change;
   TextHandler on_submit;
@@ -455,6 +460,8 @@ struct LockSurfaceProps {
   std::optional<float> height;
   // Bits a channel in the lock surfaces' buffers; see ColorDepth.
   ColorDepth color_depth = ColorDepth::bits8;
+  // Hide the Wayland pointer while it is over this lock surface.
+  bool hide_cursor = false;
 };
 
 // Forgets a text field's retained value and focus, e.g. when a popup closes;

@@ -34,6 +34,10 @@ std::vector<CaretStop> caret_stops(std::string_view text, std::string_view font,
 // cluster) of UTF-8 text starts, then text.size().
 std::vector<std::size_t> grapheme_offsets(std::string_view text);
 
+// The byte ranges of the visual lines, wrapping at word/grapheme boundaries.
+std::vector<std::pair<std::size_t,std::size_t>> wrapped_text_lines(
+    std::string_view text, std::string_view font, float size, int weight, float width);
+
 std::pair<float, float> add_text(Scene& scene, std::string_view text,
                                  std::string_view font, float size, int weight,
                                  const Rectangle& style,

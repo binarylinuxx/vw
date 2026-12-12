@@ -270,6 +270,7 @@ struct Interaction {
   ScrollHandler on_scroll_x;
   TouchHandler on_touch;
   HoverHandler on_hover;
+  std::string hover_key;
   MotionHandler on_motion;
   // Whether the pointer is within the rectangle, for on_hover.
   bool pointer_inside = false;
@@ -298,6 +299,11 @@ struct TextFieldState {
   std::optional<std::size_t> anchor;
   // Horizontal scroll that keeps the caret visible, in pixels.
   float scroll = 0.0F;
+  float scroll_y = 0.0F;
+  bool reveal_caret = true;
+  std::optional<std::size_t> visual_line;
+  std::optional<float> vertical_x;
+
   // Text an input method is still composing (text-input-v3 preedit), kept in
   // value at [preedit_start, preedit_start + preedit_length) until committed.
   std::size_t preedit_start = 0;
@@ -311,6 +317,26 @@ struct TextFieldState {
 // Where a text field's characters are, so clicks can place the caret.
 struct TextFieldLayout {
   float padding = 0.0F;
+  struct Line {
+    std::size_t start, end;
+    std::vector<std::pair<std::size_t,float>> stops;
+    float x(std::size_t offset) const {
+      for (const auto& [stop,pos]:stops) if (stop==offset) return pos;
+      return stops.empty()?0.f:stops.back().second;
+    }
+  };
+  std::vector<Line> lines;
+  float line_height = 0.f;
+  float top = 0.f;
+  std::size_t line_at(std::size_t offset,std::optional<std::size_t> affinity={}) const {
+    if (lines.empty()) return 0;
+    if (affinity && *affinity<lines.size() && lines[*affinity].start<=offset && offset<=lines[*affinity].end)
+      return *affinity;
+    auto it=std::upper_bound(lines.begin(),lines.end(),offset,
+        [](auto value,const auto& line){return value<line.start;});
+    return it==lines.begin()?0:static_cast<std::size_t>(it-lines.begin()-1);
+  }
+
   // Caret x for each character boundary, relative to the unscrolled text
   // origin; offsets index the value (password fields map bullets back).
   std::vector<std::pair<std::size_t, float>> stops;
@@ -328,6 +354,7 @@ struct TextField {
   AuthenticationHandler on_authenticated;
   bool password = false;
   bool authenticate = false;
+  bool multiline = false;
 };
 
 struct ScrollState {
@@ -395,6 +422,7 @@ struct Scene {
   double refresh_interval = 1.0;
   bool session_lock = false;
   bool lock_surface = false;
+  bool lock_hide_cursor = false;
   std::string pam_service;
   std::string pam_conf;
   std::string lock_output;

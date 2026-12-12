@@ -174,6 +174,20 @@ class TextRenderer {
     return stops;
   }
 
+  std::vector<std::pair<std::size_t,std::size_t>> wrapped_lines(const TextKey& key,float size,float width) {
+    auto uncut = key;
+    uncut.max_lines = 0;
+    uncut.ellipsize = TextEllipsize::none;
+    const auto layout = build_layout(uncut, size, width);
+    std::vector<std::pair<std::size_t,std::size_t>> out;
+    out.reserve(layout.lines.size());
+    for (const auto& line : layout.lines)
+      if (line.source != std::string::npos)
+        out.emplace_back(line.source, line.source + line.text.size());
+    if (out.empty()) out.emplace_back(0,0);
+    return out;
+  }
+
  private:
   static detail::TextLayout build_layout(const TextKey& key, float size, float max_width) {
     detail::FontSpec font;
@@ -314,6 +328,19 @@ std::vector<CaretStop> caret_stops(std::string_view text, std::string_view font,
   key.weight = weight;
   key.direction = parse_direction(direction);
   return text_renderer().caret_stops(key, size);
+}
+
+std::vector<std::pair<std::size_t,std::size_t>> wrapped_text_lines(
+    std::string_view text,std::string_view font,float size,int weight,float width) {
+  if (!std::isfinite(size) || size<=0 || !std::isfinite(width) || width<=0)
+    throw std::invalid_argument("text size and wrap width must be positive and finite");
+  if (text.empty()) return {{0,0}};
+  TextKey key;
+  key.text.assign(text);
+  key.family.assign(font.empty()?"sans-serif":font);
+  key.size_bits=std::bit_cast<std::uint32_t>(size);
+  key.weight=weight;
+  return text_renderer().wrapped_lines(key,size,width);
 }
 
 std::pair<float, float> add_text(Scene& scene, std::string_view text,
