@@ -111,7 +111,7 @@ class WaylandWidget {
   void forget_control_offer(zwayland::client::Proxy*& offer);
   // Text field under the pointer: focuses it and returns the caret offset
   // nearest x.
-  std::size_t caret_at(const TextField& field, const Interaction& interaction, double x) const;
+  std::size_t caret_at(const TextField& field, const Interaction& interaction, double x, double y) const;
   void text_pointer_press(std::size_t interaction_index);
   void create_buffer(const Frame& frame);
   void create_buffer_for(const Frame& frame, zwayland::client::Proxy*& target);

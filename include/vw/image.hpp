@@ -60,4 +60,9 @@ bool image_ready(const std::filesystem::path& path);
 int image_event_fd();
 bool drain_image_events();
 
+// Prepare caller-owned rasters without retaining the decoded source in the shared image cache.
+Bitmap load_preview_bitmap(const std::filesystem::path&, float, float);
+Bitmap load_backdrop_bitmap(const std::filesystem::path&, float, float);
+std::pair<float,float> add_prepared_image(Scene&, const Bitmap&, float, float, const Rectangle&);
+
 }  // namespace vw

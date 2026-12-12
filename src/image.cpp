@@ -947,6 +947,23 @@ std::vector<FittedBitmap>& fitted_bitmaps() {
 
 }  // namespace
 
+Bitmap load_backdrop_bitmap(const std::filesystem::path& path, float w, float h) {
+  const auto f = fit_image(*decode_image(path, w, h, 0, 0, false), w, h, ImageFit::cover);
+  return {f.pixel_width, f.pixel_height, f.pixels, f.deep};
+}
+Bitmap load_preview_bitmap(const std::filesystem::path& path, float w, float h) {
+  const auto f = fit_image(*decode_image(path, w, h, 0, 0, false), w, h, ImageFit::cover);
+  return {f.pixel_width, f.pixel_height, f.pixels, f.deep};
+}
+std::pair<float,float> add_prepared_image(Scene& scene, const Bitmap& bitmap, float width, float height, const Rectangle& style) {
+  const auto count = static_cast<std::size_t>(bitmap.width) * bitmap.height;
+  if (bitmap.empty() || (bitmap.rgba16 ? bitmap.rgba16->size() : bitmap.rgba->size()) != count ||
+      !(width > 0) || !(height > 0))
+    throw std::invalid_argument("invalid prepared bitmap or bounds");
+  push_fitted(scene, {bitmap.rgba, bitmap.rgba16, {0,0,1,1}, bitmap.width, bitmap.height, width, height}, style);
+  return {width, height};
+}
+
 std::optional<std::pair<float, float>> image_size(const std::filesystem::path& path) {
   if (path.empty()) return std::nullopt;
   try {

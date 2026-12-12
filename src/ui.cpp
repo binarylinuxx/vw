@@ -298,6 +298,7 @@ Widget Ui::push(std::size_t begin, float width, float height, const Rectangle& s
   interaction.on_scroll_x = input.on_scroll_x;
   interaction.on_touch = input.on_touch;
   interaction.on_hover = input.on_hover;
+  interaction.hover_key = input.hover_key;
   interaction.on_motion = input.on_motion;
   interaction.drag_button = input.drag_button;
   if (input.hover) {
@@ -417,7 +418,8 @@ Widget Ui::image(const ImageProps& props) {
   const std::size_t begin = scene_.rectangles.size();
   std::pair<float, float> size;
   if (props.path.empty() && props.icon.empty()) {
-    size = add_image(scene_, props.bitmap, props.width, props.height, style, props.fit);
+    size = props.prepared_bitmap ? add_prepared_image(scene_, props.bitmap, props.width, props.height, style)
+                                 : add_image(scene_, props.bitmap, props.width, props.height, style, props.fit);
   } else {
     const auto source = props.path.empty()
         ? resolve_icon(props.icon, static_cast<int>(std::max({48.0F, props.width, props.height})))
@@ -496,6 +498,78 @@ Widget Ui::text_field(const TextFieldProps& props) {
   const std::size_t begin = scene_.rectangles.size();
   scene_.add(style);
 
+  TextFieldLayout layout;
+  layout.padding = props.padding;
+  const bool multiline = props.multiline && !props.password && !props.authenticate;
+  float multiline_scroll_max = 0.f;
+  if (multiline) {
+    const float inner_x=style.x+props.padding;
+    const float width=std::max(1.f,style.width-2.f*props.padding);
+    // Keep the text, selection, and caret in the same bounded viewport.
+    layout.line_height=std::ceil(props.size*1.35f);
+    const auto ranges=wrapped_text_lines(value,props.font,props.size,props.weight,width);
+    for (const auto& [start,end] : ranges) {
+      auto& line=layout.lines.emplace_back(start,end,std::vector<std::pair<std::size_t,float>>{});
+      for (const auto& stop : caret_stops(std::string_view(value).substr(start,end-start),props.font,props.size,props.weight))
+        line.stops.emplace_back(start+stop.offset, stop.x);
+    }
+    const float total=static_cast<float>(layout.lines.size())*layout.line_height;
+    layout.top=total<=layout.line_height?std::max(0.f,(style.height-layout.line_height)*.5f):
+               std::min(props.padding, std::max(0.f,(style.height-layout.line_height)*.5f));
+    const float viewport=std::max(1.f,style.height-2.f*layout.top);
+    multiline_scroll_max=std::max(0.f,total-viewport);
+    const auto caret_row=layout.line_at(state->caret,state->visual_line);
+    const float caret_y=static_cast<float>(caret_row)*layout.line_height;
+    if (state->focused && state->reveal_caret) {
+      if (caret_y < state->scroll_y) state->scroll_y=caret_y;
+      if (caret_y+layout.line_height>state->scroll_y+viewport) state->scroll_y=caret_y+layout.line_height-viewport;
+    }
+    state->scroll_y=std::clamp(state->scroll_y,0.f,multiline_scroll_max);
+    Rectangle content=style;
+    content.radius=0; content.border_width=0; content.clip_radius=0;
+    content.corner_radii={-1.f,-1.f,-1.f,-1.f};
+    content.clip=intersect_clip(style.clip,{inner_x-1.f,style.y+layout.top,width+2.f,viewport});
+    const auto y_for=[&](std::size_t line){return style.y+layout.top+static_cast<float>(line)*layout.line_height-state->scroll_y;};
+    const std::size_t lo=state->selection_start(), hi=state->selection_end();
+    for (std::size_t n=0;n<layout.lines.size();++n) {
+      const auto& line=layout.lines[n]; const float y=y_for(n);
+      if (y+layout.line_height<=content.clip[1] || y>=content.clip[1]+content.clip[3]) continue;
+      if (state->focused && lo<hi && hi>line.start && (lo<line.end ||
+          (lo==line.end && line.end<value.size() && value[line.end]=='\n'))) {
+        const auto from=std::clamp(lo,line.start,line.end), to=std::clamp(hi,line.start,line.end);
+        float start_x=line.x(from), end_x=line.x(to);
+        if (hi>line.end && line.end<value.size() && value[line.end]=='\n') end_x+=props.size*.35f;
+        Rectangle selection=content;
+        selection.x=inner_x+std::min(start_x,end_x);
+        selection.y=y;
+        selection.width=std::max(1.f,std::abs(end_x-start_x));
+        selection.height=layout.line_height;
+        selection.color=clamped(props.selection_color.value_or(Color{focus[0],focus[1],focus[2],focus[3]*.35f}));
+        selection.color2=selection.color;
+        scene_.add(selection);
+      }
+      const auto shown=value.empty()?std::string_view(props.placeholder):
+          std::string_view(value).substr(line.start,line.end-line.start);
+      if (!shown.empty()) {
+        Rectangle ink=content;
+        ink.x=inner_x; ink.y=y;
+        ink.color=clamped(value.empty()?props.placeholder_color.value_or(Color{.45f,.5f,.6f,1.f}):
+            props.text_color.value_or(Color{.92f,.95f,1.f,1.f}));
+        const std::size_t first=scene_.rectangles.size();
+        const auto [ignored,h]=add_text(scene_,shown,props.font,props.size,props.weight,
+            ink,TextOptions{0.f,1,"start","none"});
+        for (auto k=first;k<scene_.rectangles.size();++k) scene_.rectangles[k].y+=(layout.line_height-h)*.5f;
+      }
+    }
+    if (state->focused) {
+      Rectangle caret=content;
+      caret.x=inner_x+layout.lines[caret_row].x(state->caret)-.5f;
+      caret.y=y_for(caret_row);
+      caret.width=1.5f; caret.height=layout.line_height; caret.radius=1.f;
+      caret.color=clamped(props.caret_color.value_or(focus)); caret.color2=caret.color;
+      scene_.add(caret);
+    }
+  } else {
   // What is drawn: the value, one bullet per character for passwords.
   std::vector<std::size_t> boundaries;  // value offsets of character boundaries
   std::string shown;
@@ -508,8 +582,6 @@ Widget Ui::text_field(const TextFieldProps& props) {
   } else {
     shown = value;
   }
-  TextFieldLayout layout;
-  layout.padding = props.padding;
   if (!shown.empty()) {
     const auto stops = caret_stops(shown, props.font, props.size, props.weight);
     for (std::size_t index = 0; index < stops.size() && index < boundaries.size(); ++index)
@@ -592,11 +664,14 @@ Widget Ui::text_field(const TextFieldProps& props) {
     scene_.add(caret);
   }
 
+  }
+
   TextField field;
   field.id = props.id;
   field.state = state;
   field.password = props.password;
   field.authenticate = props.authenticate;
+  field.multiline = multiline;
   field.max_length = props.max_length;
   field.layout = std::move(layout);
   field.on_change = props.on_change;
@@ -612,6 +687,11 @@ Widget Ui::text_field(const TextFieldProps& props) {
   interaction.height = style.height;
   interaction.enabled = style.visible;
   interaction.text_field = static_cast<int>(scene_.text_fields.size());
+  if (multiline && multiline_scroll_max>0.f)
+    interaction.on_scroll=[state,multiline_scroll_max](const ScrollEvent& e) {
+      state->reveal_caret=false;
+      state->scroll_y=std::clamp(state->scroll_y+static_cast<float>(e.delta),0.f,multiline_scroll_max);
+    };
   interaction.clip = style.clip;
   field.interaction = scene_.interactions.size();
   scene_.interactions.push_back(std::move(interaction));
@@ -1115,6 +1195,7 @@ void Ui::lock_surface(const LockSurfaceProps& props) {
   const std::uint32_t height = surface_dimension(
       props.height.value_or(static_cast<float>(context.height)), "lock surface");
   scene_.lock_surface = true;
+  scene_.lock_hide_cursor = props.hide_cursor;
   scene_.color_depth = props.color_depth;
   scene_.toplevel_width = context.output.empty() ? width : context.width;
   scene_.toplevel_height = context.output.empty() ? height : context.height;
