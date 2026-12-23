@@ -2356,8 +2356,11 @@ void run_surfaces(SceneSource& shared, std::span<SceneSource* const> surfaces, R
       // animation when a surface is occluded and the compositor has stopped
       // delivering frame callbacks: an animating surface redraws on its own.
       for (Slot& slot : slots) {
-        if (now < slot.due() || slot.fresh) continue;
+        if (now < slot.due()) continue;
+        // Counts as refreshed even when its frame does the work: a due time
+        // left in the past would keep the loop from sleeping.
         slot.refreshed = now;
+        if (slot.fresh) continue;
         if (!slot.widget) {
           slot.absent_epoch = global_input_epoch;
           materialize(slot, renderer);
