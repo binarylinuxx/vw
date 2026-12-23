@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -29,6 +30,9 @@ class SceneSource {
   // Directory to watch for edits, and which changed file names matter.
   virtual std::optional<std::filesystem::path> watch_directory() const { return std::nullopt; }
   virtual bool affects(std::string_view /*file_name*/) const { return false; }
+  // Whether this surface alone should rebuild, asked once each time the loop
+  // wakes; true once for each request.
+  virtual bool take_invalid() { return false; }
 };
 
 // Connects to the compositor, renders and runs the event loop until the
@@ -61,6 +65,9 @@ class App : public SceneSource {
   ~App() override;
 
   App& surface(BuildFunction build);
+  // A named surface, for on_event and invalidate to address. Several may
+  // share a name.
+  App& surface(std::string name, BuildFunction build);
 
   // One surface per monitor, each built for its output and shown on it, so
   // a bar knows its monitor's size from the first frame:
@@ -74,10 +81,20 @@ class App : public SceneSource {
   // SurfaceProps::output defaults to the output being built. Up to `most`
   // monitors at once.
   App& per_output(OutputBuildFunction build, std::size_t most = 8);
+  // The name stands for the surfaces of every monitor.
+  App& per_output(std::string name, OutputBuildFunction build, std::size_t most = 8);
 
   // Rebuild whenever fd becomes readable and drain() returns true. A
   // negative fd (an unavailable service) is ignored.
   App& on_event(int fd, std::function<bool()> drain);
+  // The same, but only the surfaces with these names rebuild. run() fails
+  // when a name belongs to no surface.
+  App& on_event(int fd, std::function<bool()> drain, std::vector<std::string> surfaces);
+
+  // Rebuilds the surfaces called `name` the next time the loop runs, waking
+  // it. Callable from any thread once every surface is added. False when no
+  // surface has the name.
+  bool invalidate(std::string_view name);
 
   // Builds the first surface; useful for checking a scene without Wayland.
   Scene build() override;
@@ -93,6 +110,8 @@ class App : public SceneSource {
   std::vector<std::unique_ptr<Surface>> surfaces_;
   std::vector<std::shared_ptr<Outputs>> output_groups_;
   std::vector<EventSource> events_;
+  std::vector<std::string> addressed_;
+  int wake_ = -1;
   bool watching_outputs_ = false;
 };
 

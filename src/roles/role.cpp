@@ -29,7 +29,8 @@ client::Proxy& Role::registry() const { return *widget_.registry_; }
 client::Proxy& Role::compositor() const { return *widget_.compositor_; }
 client::Proxy*& Role::surface() const { return widget_.surface_; }
 Scene& Role::scene() const { return widget_.scene_; }
-client::Proxy* Role::buffer() const { return widget_.buffer_; }
+const Frame& Role::frame() const { return widget_.frame_; }
+FrameChain& Role::chain() const { return *widget_.chain_; }
 std::uint32_t Role::width() const { return widget_.width_; }
 std::uint32_t Role::height() const { return widget_.height_; }
 
@@ -44,7 +45,10 @@ bool Role::configured() const { return widget_.configured_; }
 void Role::mark_configured() const { widget_.configured_ = true; }
 bool Role::can_render() const { return widget_.renderer_ != nullptr && widget_.source_ != nullptr; }
 Scene Role::build() const { return widget_.source_->build(); }
-Frame Role::render(const Scene& scene) const { return widget_.renderer_->render(scene); }
+Frame Role::render(const Scene& scene, FrameChain& chain) const {
+  return widget_.renderer_->render(scene, chain);
+}
+std::shared_ptr<FrameChain> Role::make_chain() const { return widget_.renderer_->make_chain(); }
 void Role::rebuild(bool input) const { widget_.refresh_scene(input); }
 
 void Role::create_surface() const {
@@ -56,18 +60,14 @@ void Role::create_surface() const {
 
 void Role::set_input_region() const { widget_.configure_surface_input(widget_.scene_); }
 
-void Role::create_buffer_for(const Frame& frame, client::Proxy*& target) const {
-  widget_.create_buffer_for(frame, target);
-}
-
-void Role::commit_buffer(client::Proxy& surface, client::Proxy* buffer,
-                         std::uint32_t width, std::uint32_t height) const {
+void Role::commit_frame(client::Proxy& surface, FrameChain& chain, const Frame& frame) const {
+  client::Proxy* buffer = widget_.buffer_for(frame);
   generated::wl_surface_attach(display(), surface.id, buffer, 0, 0);
-  generated::wl_surface_damage_buffer(display(), surface.id, 0, 0,
-                                      static_cast<std::int32_t>(width),
-                                      static_cast<std::int32_t>(height));
+  for (const Box& box : Renderer::commit(chain, frame))
+    generated::wl_surface_damage_buffer(display(), surface.id, box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
   if (widget_.wants_frame()) widget_.add_frame_callback(surface.id);
   generated::wl_surface_commit(display(), surface.id);
+  widget_.drop_buffers();
 }
 
 void Role::close() const { widget_.closed_ = true; }

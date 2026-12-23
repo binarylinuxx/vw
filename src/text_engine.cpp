@@ -1,5 +1,6 @@
 #include "text_engine.hpp"
 
+#include "cache.hpp"
 #include "linebreak.hpp"
 #include "unicode_data.hpp"
 
@@ -13,6 +14,8 @@
 #include <hb.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -256,6 +259,80 @@ struct GlyphImage {
   int height = 0;
   bool color = false;
   std::vector<std::uint8_t> data;
+};
+
+// Rasterized glyphs packed one after another into pages, so any text can
+// reuse a glyph an earlier one drew.
+class GlyphAtlas {
+ public:
+  struct Key {
+    std::uint32_t font = 0;
+    std::uint32_t index = 0;
+    std::uint32_t size = 0;
+    // Only for colour glyphs, which may paint with the text's colour.
+    std::array<std::uint32_t, 3> foreground{};
+    std::uint8_t phase_x = 0;
+    std::uint8_t phase_y = 0;
+    bool color = false;
+    bool operator==(const Key&) const = default;
+  };
+  struct Glyph {
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+    bool color = false;
+    const std::uint8_t* data = nullptr;
+  };
+
+  const Glyph* find(const Key& key) const {
+    const auto found = glyphs_.find(key);
+    return found == glyphs_.end() ? nullptr : &found->second;
+  }
+
+  const Glyph& add(const Key& key, const GlyphImage& image) {
+    const std::size_t bytes = image.data.size();
+    if (pages_.empty() || pages_.back().size - pages_.back().used < bytes) {
+      const std::size_t size = std::max(page_bytes, bytes);
+      pages_.push_back({std::make_unique<std::uint8_t[]>(size), size, 0});
+      cache_counters().glyphs.used += size;
+    }
+    Page& page = pages_.back();
+    std::uint8_t* place = page.data.get() + page.used;
+    std::ranges::copy(image.data, place);
+    page.used += bytes;
+    return glyphs_.emplace(key, Glyph{image.left, image.top, image.width, image.height, image.color, place})
+        .first->second;
+  }
+
+  // Starts over when full. Not while a text is being drawn: it points in here.
+  void trim() {
+    auto& [limit, used] = cache_counters().glyphs;
+    if (used <= limit) return;
+    glyphs_.clear();
+    pages_.clear();
+    used = 0;
+  }
+
+ private:
+  static constexpr std::size_t page_bytes = 128U << 10U;
+  struct Page {
+    std::unique_ptr<std::uint8_t[]> data;
+    std::size_t size = 0;
+    std::size_t used = 0;
+  };
+  struct Hash {
+    std::size_t operator()(const Key& key) const noexcept {
+      std::size_t seed = key.font;
+      for (const std::size_t part : {std::size_t{key.index}, std::size_t{key.size}, std::size_t{key.foreground[0]},
+                                     std::size_t{key.foreground[1]}, std::size_t{key.foreground[2]},
+                                     std::size_t{key.phase_x} | std::size_t{key.phase_y} << 8U | std::size_t{key.color} << 16U})
+        seed ^= part + 0x9e3779b97f4a7c15ULL + (seed << 12U) + (seed >> 4U);
+      return seed;
+    }
+  };
+  std::unordered_map<Key, Glyph, Hash> glyphs_;
+  std::vector<Page> pages_;
 };
 
 struct Rgba {
@@ -631,8 +708,9 @@ class Engine {
     struct Placed {
       int x = 0;
       int y = 0;
-      GlyphImage image;
+      const GlyphAtlas::Glyph* image = nullptr;
     };
+    atlas_.trim();
     const auto place = [&](float shift_x, float shift_y) {
       std::vector<Placed> placed;
       for (const auto& line : layout.lines) {
@@ -645,10 +723,10 @@ class Engine {
           const float whole_y = std::floor(pen_y);
           const int phase_x = static_cast<int>(std::lround((pen_x - whole_x) * 4.0F)) * 16;
           const int phase_y = static_cast<int>(std::lround((pen_y - whole_y) * 4.0F)) * 16;
-          GlyphImage image = render(glyph.font, glyph.index, layout.size, phase_x, phase_y, !alpha_mask, color);
+          const GlyphAtlas::Glyph& image =
+              cached(glyph.font, glyph.index, layout.size, phase_x, phase_y, !alpha_mask, color);
           if (image.width == 0 || image.height == 0) continue;
-          placed.push_back({static_cast<int>(whole_x) + image.left,
-                            static_cast<int>(whole_y) - image.top, std::move(image)});
+          placed.push_back({static_cast<int>(whole_x) + image.left, static_cast<int>(whole_y) - image.top, &image});
         }
       }
       return placed;
@@ -661,8 +739,8 @@ class Engine {
     for (const auto& glyph : unshifted) {
       ink_left = std::min(ink_left, glyph.x);
       ink_top = std::min(ink_top, glyph.y);
-      ink_right = std::max(ink_right, glyph.x + glyph.image.width);
-      ink_bottom = std::max(ink_bottom, glyph.y + glyph.image.height);
+      ink_right = std::max(ink_right, glyph.x + glyph.image->width);
+      ink_bottom = std::max(ink_bottom, glyph.y + glyph.image->height);
     }
     TextRaster raster;
     raster.alpha_mask = alpha_mask;
@@ -684,7 +762,7 @@ class Engine {
     const float green = std::clamp(color[1], 0.0F, 1.0F);
     const float blue = std::clamp(color[2], 0.0F, 1.0F);
     for (const auto& glyph : *drawn) {
-      const GlyphImage& image = glyph.image;
+      const GlyphAtlas::Glyph& image = *glyph.image;
       for (int row = 0; row < image.height; ++row) {
         const int y = glyph.y + row + raster.extra_top;
         if (y < 0 || y >= raster.height) continue;
@@ -696,7 +774,7 @@ class Engine {
               (static_cast<std::size_t>(y) * raster.width + x) * channels;
           float r = 0, g = 0, b = 0, a = 0;
           if (image.color) {
-            const std::uint8_t* pixel = image.data.data() + source * 4;
+            const std::uint8_t* pixel = image.data + source * 4;
             b = pixel[0] / 255.0F;
             g = pixel[1] / 255.0F;
             r = pixel[2] / 255.0F;
@@ -1288,6 +1366,17 @@ class Engine {
     image.color = false;
   }
 
+  const GlyphAtlas::Glyph& cached(std::uint32_t id, std::uint32_t index, float size, int phase_x, int phase_y,
+                                  bool color, const std::array<float, 4>& foreground) {
+    GlyphAtlas::Key key{id, index, std::bit_cast<std::uint32_t>(size), {}, static_cast<std::uint8_t>(phase_x),
+                        static_cast<std::uint8_t>(phase_y), color};
+    if (color)
+      for (std::size_t channel = 0; channel < 3; ++channel)
+        key.foreground[channel] = std::bit_cast<std::uint32_t>(foreground[channel]);
+    if (const GlyphAtlas::Glyph* found = atlas_.find(key)) return *found;
+    return atlas_.add(key, render(id, index, size, phase_x, phase_y, color, foreground));
+  }
+
   GlyphImage render(std::uint32_t id, std::uint32_t index, float size, int phase_x, int phase_y, bool color,
                     const std::array<float, 4>& foreground) {
     const FontInstance& font = *instances_[id];
@@ -1392,6 +1481,7 @@ class Engine {
   int requested_weight_ = FC_WEIGHT_REGULAR;
   std::unordered_map<std::string, std::unique_ptr<FontList>> lists_;
   std::vector<std::unique_ptr<FontInstance>> instances_;
+  GlyphAtlas atlas_;
 };
 
 Engine& engine() {

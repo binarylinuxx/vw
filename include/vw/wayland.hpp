@@ -34,7 +34,7 @@ void run_surfaces(SceneSource& shared, std::span<SceneSource* const> surfaces, R
 // One surface and its own Wayland connection.
 class WaylandWidget {
  public:
-  WaylandWidget(const Scene& scene, const Frame& frame);
+  WaylandWidget(const Scene& scene, Renderer& renderer);
   ~WaylandWidget();
   WaylandWidget(const WaylandWidget&) = delete;
   WaylandWidget& operator=(const WaylandWidget&) = delete;
@@ -59,6 +59,8 @@ class WaylandWidget {
   // When the next key repeat is due, and firing it.
   std::optional<std::chrono::steady_clock::time_point> deadline() const;
   void timers(std::chrono::steady_clock::time_point now);
+  // Destroys the wl_buffers of frames that are gone.
+  void drop_buffers();
   bool take_focus_events() { return dispatch_focus_events(); }
   bool closed_by_compositor() const { return closed_; }
   // The scene unmapped or changed role; the driver drops or recreates it.
@@ -113,10 +115,11 @@ class WaylandWidget {
   // nearest x.
   std::size_t caret_at(const TextField& field, const Interaction& interaction, double x, double y) const;
   void text_pointer_press(std::size_t interaction_index);
-  void create_buffer(const Frame& frame);
-  void create_buffer_for(const Frame& frame, zwayland::client::Proxy*& target);
+  zwayland::client::Proxy* create_buffer(const FrameBuffer& frame);
+  // The frame's wl_buffer, made the first time it is shown.
+  zwayland::client::Proxy* buffer_for(const Frame& frame);
   void configure_surface_input(const Scene& scene);
-  void reload(const Scene& scene, const Frame& frame);
+  void reload(const Scene& scene);
   bool animate_hover(float elapsed_seconds);
   void request_animation_frame();
   // Whether another frame is wanted (a tween, a hover fade, a pending drag).
@@ -149,7 +152,13 @@ class WaylandWidget {
   std::vector<PendingFocus> focus_events_;
   zwayland::client::Proxy* registry_ = nullptr;
   zwayland::client::Proxy* surface_ = nullptr;
-  zwayland::client::Proxy* buffer_ = nullptr;
+  std::shared_ptr<FrameChain> chain_;
+  Frame frame_;
+  struct Buffer {
+    std::weak_ptr<FrameBuffer> frame;
+    zwayland::client::Proxy* proxy = nullptr;
+  };
+  std::vector<Buffer> buffers_;
   zwayland::client::Proxy* seat_ = nullptr;
   zwayland::client::Proxy* pointer_ = nullptr;
   zwayland::client::Proxy* keyboard_ = nullptr;

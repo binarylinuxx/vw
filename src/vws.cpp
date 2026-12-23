@@ -214,6 +214,8 @@ std::string validate(const Interface& interface, std::uint16_t& flags) {
     else if (binding == 3) flags |= uses_targets | reads_data;
     // A pass writing a named image (binding 4) draws there, not on the surface.
     else if (binding == 4) target = true, flags |= uses_targets | reads_data;
+    // Text and image pixels, for vw's own raster shader.
+    else if (binding == 5) continue;
     else return std::format("binding {} does not exist; vw provides 0 (target), 1 (data), 2 (backdrop), "
                             "3 and 4 (pass images)", binding);
   }

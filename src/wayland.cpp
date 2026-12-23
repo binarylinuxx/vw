@@ -237,13 +237,16 @@ struct WaylandWidget::KeyboardState {
   }
 };
 
-WaylandWidget::WaylandWidget(const Scene& scene, const Frame& frame)
-    : display_(zwayland::client::Display::connect()), scene_(scene),
-      width_(frame.width), height_(frame.height) {
+WaylandWidget::WaylandWidget(const Scene& scene, Renderer& renderer)
+    : display_(zwayland::client::Display::connect()), chain_(renderer.make_chain()), scene_(scene),
+      width_(scene.width), height_(scene.height) {
   if (!display_) throw std::runtime_error("could not connect to the Wayland compositor");
   role_ = roles::make_role(scene_, *this);
-  discover_globals(frame.shared_memory);
-  if (roles::uses_widget_buffer(scene_)) create_buffer(frame);
+  discover_globals(renderer.uses_shared_memory());
+  if (roles::uses_widget_buffer(scene_)) {
+    frame_ = renderer.render(scene_, *chain_);
+    (void)buffer_for(frame_);
+  }
   role_->create();
   // Data control works without input, so the first surface can serve the
   // clipboard until another one receives input.
@@ -725,11 +728,31 @@ void WaylandWidget::create_pointer() {
   pointer_->set_observer(generated::wl_pointer_observer(PointerEvents{this}));
 }
 
-void WaylandWidget::create_buffer(const Frame& frame) {
-  create_buffer_for(frame, buffer_);
+void WaylandWidget::drop_buffers() {
+  const auto dropped = std::erase_if(buffers_, [this](const Buffer& buffer) {
+    if (!buffer.frame.expired()) return false;
+    generated::wl_buffer_destroy(*display_, buffer.proxy->id);
+    return true;
+  });
+  if (dropped > 0) (void)display_->flush();
 }
 
-void WaylandWidget::create_buffer_for(const Frame& frame, client::Proxy*& target) {
+client::Proxy* WaylandWidget::buffer_for(const Frame& frame) {
+  for (const Buffer& buffer : buffers_)
+    if (buffer.frame.lock() == frame) return buffer.proxy;
+  client::Proxy* proxy = create_buffer(*frame);
+  struct BufferEvents {
+    std::weak_ptr<FrameBuffer> frame;
+    void release(client::Proxy&) {
+      if (const Frame released = frame.lock()) released->busy = false;
+    }
+  };
+  proxy->set_observer(generated::wl_buffer_observer(BufferEvents{frame}));
+  buffers_.push_back({frame, proxy});
+  return proxy;
+}
+
+client::Proxy* WaylandWidget::create_buffer(const FrameBuffer& frame) {
   using namespace zwayland;
   if (frame.shared_memory) {
     const std::uint64_t bytes = std::uint64_t(frame.stride) * frame.height;
@@ -738,18 +761,14 @@ void WaylandWidget::create_buffer_for(const Frame& frame, client::Proxy*& target
         frame.height > std::numeric_limits<std::int32_t>::max() || frame.fd < 0 ||
         std::uint64_t(frame.width) * 4 > frame.stride)
       throw std::runtime_error("invalid wl_shm frame");
-    if (target != nullptr) {
-      generated::wl_buffer_destroy(*display_, target->id);
-      target = nullptr;
-    }
     const auto pool = generated::wl_shm_create_pool(*display_, shm_->id, frame.fd, static_cast<std::int32_t>(bytes));
     if (display_->find_proxy(pool) == nullptr) throw std::runtime_error("could not create wl_shm pool");
-    const auto buffer = generated::wl_shm_pool_create_buffer(*display_, pool, 0,
+    const auto id = generated::wl_shm_pool_create_buffer(*display_, pool, 0,
         frame.width, frame.height, frame.stride, generated::WL_SHM_FORMAT_ARGB8888);
-    target = display_->find_proxy(buffer);
+    client::Proxy* buffer = display_->find_proxy(id);
     generated::wl_shm_pool_destroy(*display_, pool);
-    if (target == nullptr) throw std::runtime_error("could not create wl_shm buffer");
-    return;
+    if (buffer == nullptr) throw std::runtime_error("could not create wl_shm buffer");
+    return buffer;
   }
   if (dmabuf_ == nullptr) throw std::runtime_error("linux-dmabuf transport was not initialized");
   // A deeper buffer than 8 bits needs the compositor's word that it takes it.
@@ -760,10 +779,6 @@ void WaylandWidget::create_buffer_for(const Frame& frame, client::Proxy*& target
                           static_cast<char>(frame.drm_format >> 16U), static_cast<char>(frame.drm_format >> 24U), '\0'};
     throw std::runtime_error(std::string("the compositor does not accept ") + name +
                              " buffers; use an 8-bit color_depth for this surface");
-  }
-  if (target != nullptr) {
-    generated::wl_buffer_destroy(*display_, target->id);
-    target = nullptr;
   }
   const std::uint32_t params_id =
       generated::zwp_linux_dmabuf_v1_create_params(*display_, dmabuf_->id);
@@ -776,9 +791,10 @@ void WaylandWidget::create_buffer_for(const Frame& frame, client::Proxy*& target
   const std::uint32_t buffer_id = generated::zwp_linux_buffer_params_v1_create_immed(
       *display_, params->id, static_cast<std::int32_t>(frame.width),
       static_cast<std::int32_t>(frame.height), frame.drm_format, 0);
-  target = display_->find_proxy(buffer_id);
+  client::Proxy* buffer = display_->find_proxy(buffer_id);
   generated::zwp_linux_buffer_params_v1_destroy(*display_, params->id);
-  if (target == nullptr) throw std::runtime_error("could not create wl_buffer");
+  if (buffer == nullptr) throw std::runtime_error("could not create wl_buffer");
+  return buffer;
 }
 
 void WaylandWidget::configure_surface_input(const Scene& scene) {
@@ -1538,14 +1554,7 @@ void WaylandWidget::refresh_scene(bool input) {
         after_leave.animating = true;
       next = std::move(after_leave);
     }
-    // Rebuilds often change nothing visible (a service event, a clock that
-    // has not ticked over): adopt the scene for its handlers, skip the frame.
-    if (configured_ && !next.shader_time && same_presentation(next, scene_)) {
-      reload(next, Frame(0, 0, -1, 0, 0));
-      return;
-    }
-    Frame frame = renderer_->render(next);
-    reload(next, frame);
+    reload(next);
   } catch (const std::exception& error) {
     std::cerr << "vw: input refresh failed: " << error.what() << '\n';
   }
@@ -1918,21 +1927,18 @@ void WaylandWidget::add_frame_callback(std::uint32_t surface) {
   });
 }
 
-void WaylandWidget::reload(const Scene& scene, const Frame& frame) {
+void WaylandWidget::reload(const Scene& scene) {
   if (roles::kind(scene) != roles::kind(scene_))
     throw std::runtime_error("cannot change Wayland surface role on reload");
-  if (role_->reload(scene, frame)) {
+  if (role_->reload(scene)) {
     sync_text_input();
     return;
   }
-  const bool buffer_size_changed = frame.width != width_ || frame.height != height_;
-  const Frame* next_frame = &frame;
-  std::optional<Frame> retained_hover_frame;
-  bool redraw_hover = false;
-  if (&scene != &scene_) {
-    const Scene previous = scene_;
-    const int retained_hover = hovered_;
-    scene_ = scene;
+  Scene previous;
+  const bool rebuilt = &scene != &scene_;
+  const int retained_hover = hovered_;
+  if (rebuilt) {
+    previous = std::exchange(scene_, scene);
     // A rebuilt scene starts from where the pointer is now, without firing:
     // only pointer movement crosses hover boundaries.
     for (Interaction& interaction : scene_.interactions)
@@ -1945,26 +1951,32 @@ void WaylandWidget::reload(const Scene& scene, const Frame& frame) {
                    : -1;
     if (hovered_ >= 0) {
       Interaction& interaction = scene_.interactions[static_cast<std::size_t>(hovered_)];
+      const Interaction& before = previous.interactions[static_cast<std::size_t>(hovered_)];
       interaction.hovered = true;
-      interaction.hover_amount = previous.interactions[static_cast<std::size_t>(hovered_)].hover_amount;
-      interaction.hover_target = previous.interactions[static_cast<std::size_t>(hovered_)].hover_target;
+      interaction.hover_amount = before.hover_amount;
+      interaction.hover_target = before.hover_target;
       (void)animate_hover(0.0F);
-      // Only a visible hover needs painting over what was already rendered.
-      redraw_hover = interaction.hover_amount > 0.0F &&
-                     (interaction.has_hover_color || interaction.hover_scale != 1.0F);
     }
-    if (same_presentation(scene_, previous)) return;
-    if (redraw_hover && renderer_ != nullptr) {
-      retained_hover_frame.emplace(renderer_->render(scene_));
-      next_frame = &*retained_hover_frame;
-    }
+    // Rebuilds often change nothing visible (a service event, a clock that
+    // has not ticked over): adopt the scene for its handlers, skip the frame.
+    if (!scene_.shader_time && same_presentation(scene_, previous)) return;
   }
-  width_ = next_frame->width;
-  height_ = next_frame->height;
-  create_buffer(*next_frame);
+  try {
+    frame_ = renderer_->render(scene_, *chain_);
+  } catch (...) {
+    // Keep showing, and comparing with, the scene that was last drawn.
+    if (rebuilt) {
+      scene_ = std::move(previous);
+      hovered_ = retained_hover;
+    }
+    throw;
+  }
+  const bool buffer_size_changed = frame_->width != width_ || frame_->height != height_;
+  width_ = frame_->width;
+  height_ = frame_->height;
   sync_text_input();
   // Service events and animation ticks can arrive before the initial role
-  // configure. Keep the newest wl_buffer ready, but never attach it before ack.
+  // configure. Keep the newest frame ready, but never attach it before ack.
   if (!configured_) return;
   role_->present(buffer_size_changed);
 }
@@ -2103,7 +2115,7 @@ bool WaylandWidget::tick(std::chrono::steady_clock::time_point now) {
   }
   // Motion stopped: the next animation starts its pacing afresh.
   paced_time_ = {};
-  if (hover_changed) reload(scene_, renderer_->render(scene_));
+  if (hover_changed) reload(scene_);
   return false;
 }
 
@@ -2144,6 +2156,8 @@ struct Slot {
   // Rebuilt by its animation frame this iteration, or about to be: other
   // rebuilds leave it alone so it renders once per frame.
   bool fresh = false;
+  // Its source asked for a rebuild that has not happened yet.
+  bool invalid = false;
 
   // Unmapped surfaces are probed once a second, as before.
   double interval() const { return widget ? widget->scene().refresh_interval : 1.0; }
@@ -2160,12 +2174,7 @@ void materialize(Slot& slot, Renderer& renderer) {
     set_surface_size({});
     const Scene scene = slot.source->build();
     if (!scene.mapped) return;
-    Frame frame = roles::uses_widget_buffer(scene) ? renderer.render(scene)
-                                                         : Frame(scene.width, scene.height, -1, 0, 0);
-    // A session lock renders its buffers after each output is configured.
-    // Negotiate their transport before requesting the lock.
-    frame.shared_memory = renderer.uses_shared_memory();
-    slot.widget = std::make_unique<WaylandWidget>(scene, frame);
+    slot.widget = std::make_unique<WaylandWidget>(scene, renderer);
     slot.widget->attach(*slot.source, renderer);
     slot.widget->mark_epoch(global_input_epoch);
   } catch (const std::exception& error) {
@@ -2174,17 +2183,20 @@ void materialize(Slot& slot, Renderer& renderer) {
   }
 }
 
-// Rebuilds every surface (or only those behind the input epoch), creating
-// surfaces whose scenes have mapped since the last pass.
+// Rebuilds every surface (or only invalid ones and those behind the input
+// epoch), creating surfaces whose scenes have mapped since the last pass.
 void synchronize(std::span<Slot> slots, Renderer& renderer, bool everything) {
   for (Slot& slot : slots) {
+    const bool wanted = everything || slot.invalid;
     if (!slot.widget) {
-      if (!everything && slot.absent_epoch == global_input_epoch) continue;
+      if (!wanted && slot.absent_epoch == global_input_epoch) continue;
       slot.absent_epoch = global_input_epoch;
+      slot.invalid = false;
       materialize(slot, renderer);
       continue;
     }
-    if (slot.fresh || (!everything && slot.widget->input_epoch() == global_input_epoch)) continue;
+    if (slot.fresh || (!wanted && slot.widget->input_epoch() == global_input_epoch)) continue;
+    slot.invalid = false;
     slot.widget->refresh(false);
     slot.widget->mark_epoch(global_input_epoch);
   }
@@ -2210,12 +2222,7 @@ void run_surfaces(SceneSource& shared, std::span<SceneSource* const> surfaces, R
     set_surface_size({});
     const Scene scene = slot.source->build();
     if (!scene.mapped) continue;
-    Frame frame = roles::uses_widget_buffer(scene) ? renderer.render(scene)
-                                                         : Frame(scene.width, scene.height, -1, 0, 0);
-    // A session lock renders its buffers after each output is configured.
-    // Negotiate their transport before requesting the lock.
-    frame.shared_memory = renderer.uses_shared_memory();
-    slot.widget = std::make_unique<WaylandWidget>(scene, frame);
+    slot.widget = std::make_unique<WaylandWidget>(scene, renderer);
     slot.widget->attach(*slot.source, renderer);
   }
 
@@ -2248,6 +2255,8 @@ void run_surfaces(SceneSource& shared, std::span<SceneSource* const> surfaces, R
     for (const Slot& slot : slots) wake_at = std::min(wake_at, slot.due());
     for (const Slot* slot : polled)
       if (const auto due = slot->widget->deadline()) wake_at = std::min(wake_at, *due);
+    const auto trim_at = renderer.trim_due();
+    if (trim_at) wake_at = std::min(wake_at, *trim_at);
     const double wait_ms = std::max(0.0, std::chrono::duration<double, std::milli>(wake_at - before_poll).count());
     // An unlock finished in prepare() is handled without waiting.
     const int timeout = closing ? 0 : static_cast<int>(std::ceil(wait_ms));
@@ -2329,9 +2338,11 @@ void run_surfaces(SceneSource& shared, std::span<SceneSource* const> surfaces, R
     const auto now = std::chrono::steady_clock::now();
     for (Slot& slot : slots) {
       slot.fresh = false;
+      if (slot.source->take_invalid()) slot.invalid = true;
       if (!slot.widget) continue;
       if (slot.widget->tick(now)) {
         slot.fresh = true;
+        slot.invalid = false;
         slot.widget->mark_epoch(global_input_epoch);
       } else if (!force_reload && slot.widget->frame_coming(now)) {
         slot.fresh = true;
@@ -2363,14 +2374,21 @@ void run_surfaces(SceneSource& shared, std::span<SceneSource* const> surfaces, R
         if (slot.fresh) continue;
         if (!slot.widget) {
           slot.absent_epoch = global_input_epoch;
+          slot.invalid = false;
           materialize(slot, renderer);
         } else if (!slot.widget->animating()) {
+          slot.invalid = false;
           slot.widget->refresh(false);
           slot.widget->mark_epoch(global_input_epoch);
         }
       }
       // Input on one surface changes state the others may draw.
       synchronize(slots, renderer, false);
+    }
+    if (trim_at && now >= *trim_at) {
+      renderer.trim(now);
+      for (Slot& slot : slots)
+        if (slot.widget) slot.widget->drop_buffers();
     }
   }
 }

@@ -44,14 +44,14 @@ class Role {
   virtual void bind() = 0;
   // Creates the role objects and commits the initial state.
   virtual void create() = 0;
-  // Shows the widget's buffer for scene(). Called once ready().
+  // Shows the widget's frame() for scene(). Called once ready().
   virtual void present(bool size_changed) = 0;
   // Whether frames may be presented (the initial configure was acked).
   virtual bool ready() const { return configured(); }
   // Rebuild and reload hooks for roles that render on their own; true when
   // the role handled it.
   virtual bool refresh() { return false; }
-  virtual bool reload(const Scene&, const Frame&) { return false; }
+  virtual bool reload(const Scene&) { return false; }
   // Before each poll; true when the role used up the wakeup.
   virtual bool prepare() { return false; }
   virtual void keyboard_enter(std::uint32_t /*surface*/) {}
@@ -70,7 +70,8 @@ class Role {
   // The surface that receives input and frame callbacks.
   client::Proxy*& surface() const;
   Scene& scene() const;
-  client::Proxy* buffer() const;
+  const Frame& frame() const;
+  FrameChain& chain() const;
   std::uint32_t width() const;
   std::uint32_t height() const;
   void set_configured_size(std::uint32_t width, std::uint32_t height) const;
@@ -81,16 +82,15 @@ class Role {
   bool can_render() const;
   // Builds the scene at the current surface size, and renders one.
   Scene build() const;
-  Frame render(const Scene& scene) const;
+  Frame render(const Scene& scene, FrameChain& chain) const;
+  std::shared_ptr<FrameChain> make_chain() const;
   void rebuild(bool input = false) const;
   // Creates surface() with the scene's input region.
   void create_surface() const;
   void set_input_region() const;
-  void create_buffer_for(const Frame& frame, client::Proxy*& target) const;
-  // Attaches and damages a buffer, asks for a frame callback when an
-  // animation wants one, and commits.
-  void commit_buffer(client::Proxy& surface, client::Proxy* buffer,
-                     std::uint32_t width, std::uint32_t height) const;
+  // Attaches the frame, damages what changed since the chain's last one, asks
+  // for a frame callback when an animation wants one, and commits.
+  void commit_frame(client::Proxy& surface, FrameChain& chain, const Frame& frame) const;
   void close() const;
   // Forgets hover and press state, for when surface() changes.
   void reset_pointer() const;

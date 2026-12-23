@@ -134,7 +134,7 @@ class LayerRole final : public Role {
     if (size_changed) send_size();
     set_input_region();
     if (const Placement next = placement(); !(next == sent_)) send_placement(next);
-    commit_buffer(*surface(), buffer(), width(), height());
+    commit_frame(*surface(), chain(), frame());
     update_focus_grab();
     flush("could not flush reloaded widget");
   }
@@ -245,7 +245,7 @@ class LayerRole final : public Role {
       }
       // The rebuild failed; present the content-sized frame rather than nothing.
     }
-    commit_buffer(*surface(), buffer(), this->width(), this->height());
+    commit_frame(*surface(), chain(), frame());
     mark_configured();
     update_focus_grab();
     flush("could not present configured layer surface");

@@ -1,3 +1,4 @@
+#include "cache.hpp"
 #include "vw/image.hpp"
 #include "vw/animation.hpp"
 #include "image_decode.hpp"
@@ -252,8 +253,8 @@ int target_dimension(float requested) { return requested > 0 ? static_cast<int>(
 
 // A process may hold additional pixels in live scenes while it is drawing.
 // These limits cover ownership *by the decoded cache*, not active draws.
-constexpr std::size_t decoded_budget = 64U * 1024U * 1024U;
-constexpr std::size_t decoded_entry_budget = 48U * 1024U * 1024U;
+std::size_t decoded_budget() { return detail::cache_counters().images.limit; }
+std::size_t decoded_entry_budget() { return decoded_budget() / 4 * 3; }
 
 std::size_t pixel_bytes(const Pixels& rgba, const DeepPixels& rgba16) {
   return (rgba ? rgba->capacity() * sizeof(std::uint32_t) : 0) +
@@ -285,7 +286,7 @@ std::shared_ptr<DecodedImage> compact_image(const std::shared_ptr<DecodedImage>&
       ++preferred_skip;
     }
   }
-  if (!preferred_skip && retained_bytes(*image) <= decoded_entry_budget) return image;
+  if (!preferred_skip && retained_bytes(*image) <= decoded_entry_budget()) return image;
   auto drop_levels = [](const DecodedImage& src, std::size_t skip) {
     auto proxy = std::make_shared<DecodedImage>();
     proxy->width = src.width;
@@ -306,7 +307,7 @@ std::shared_ptr<DecodedImage> compact_image(const std::shared_ptr<DecodedImage>&
     proxy->delays_ms = image->delays_ms;
     proxy->loops = image->loops;
     for (const auto& frame : image->frames) proxy->frames.push_back(drop_levels(*frame, skip));
-    if (retained_bytes(*proxy) <= decoded_entry_budget) return proxy;
+    if (retained_bytes(*proxy) <= decoded_entry_budget()) return proxy;
   }
   return {};
 }
@@ -335,6 +336,7 @@ DecodeCache& decode_cache() {
 std::shared_ptr<DecodedImage> remove_entry(DecodeCache& cache, decltype(DecodeCache::entries)::iterator found) {
   auto retired = std::move(found->second.image);
   cache.bytes -= found->second.bytes;
+  detail::cache_counters().images.used = cache.bytes;
   cache.recent.erase(found->second.recent);
   cache.entries.erase(found);
   return retired;
@@ -359,7 +361,8 @@ std::shared_ptr<DecodedImage> retain_image(const std::string& key, const std::sh
   auto stored = compact_image(image, target_width, target_height);
   if (!stored) return {};
   const std::size_t bytes = retained_bytes(*stored) + 2 * key.size();
-  if (bytes > decoded_budget) return {};
+  const std::size_t budget = decoded_budget();
+  if (bytes > budget) return {};
   // An older decode may finish after a replacement was already cached.
   // Never evict that replacement just to install this stale decode.
   DecodeCache& cache = decode_cache();
@@ -370,11 +373,12 @@ std::shared_ptr<DecodedImage> retain_image(const std::string& key, const std::sh
     cache.recent.splice(cache.recent.end(), cache.recent, found->second.recent);
     return found->second.image;
   }
-  while (cache.bytes > decoded_budget - bytes)
+  while (cache.bytes > budget - bytes)
     retired.push_back(remove_entry(cache, cache.entries.find(cache.recent.front())));
   cache.recent.push_back(key);
   cache.entries.emplace(key, DecodeCache::Entry{stored, bytes, std::prev(cache.recent.end())});
   cache.bytes += bytes;
+  detail::cache_counters().images.used = cache.bytes;
   cache.failed.erase(key);
   return stored;
 }
@@ -435,7 +439,7 @@ std::shared_ptr<DecodedImage> read_disk_cache(
       !read(level_width) || !read(level_height) || !read(deep)) return {};
   if (width <= 0 || height <= 0 || level_width <= 0 || level_height <= 0 || deep > 1 ||
       width > (1 << 24) || height > (1 << 24) || static_cast<std::uint64_t>(width) * height > (1ULL << 28) ||
-      static_cast<std::uint64_t>(level_width) * level_height > decoded_entry_budget / (deep ? 8 : 4))
+      static_cast<std::uint64_t>(level_width) * level_height > decoded_entry_budget() / (deep ? 8 : 4))
     return {};
   // Reject impossible mip geometries before allocating.
   int mip_width = width, mip_height = height;
@@ -763,12 +767,50 @@ struct Fitted {
   float height = 0;
 };
 
+// Fitted pixels in order of use. Entries a scene still holds stay whatever
+// the limit: dropping them frees nothing and costs a resample on every build.
+template <typename Key>
+class FittedCache {
+ public:
+  const Fitted* find(const Key& key) {
+    const auto found = std::ranges::find(entries_, key, &Entry::key);
+    if (found == entries_.end()) return nullptr;
+    entries_.splice(entries_.end(), entries_, found);
+    return &entries_.back().fitted;
+  }
+
+  // `own`: how many references to the fitted pixels the entry itself has.
+  const Fitted& add(Key key, Fitted fitted, std::size_t key_bytes, long own = 1) {
+    const std::size_t bytes = pixel_bytes(fitted.pixels, fitted.deep) + key_bytes;
+    entries_.push_back({std::move(key), std::move(fitted), bytes, own});
+    auto& [limit, used] = detail::cache_counters().fitted;
+    used += bytes;
+    for (auto entry = entries_.begin(); used > limit && entry != std::prev(entries_.end());) {
+      if (entry->fitted.pixels.use_count() > entry->own || entry->fitted.deep.use_count() > entry->own) {
+        ++entry;
+        continue;
+      }
+      used -= entry->bytes;
+      entry = entries_.erase(entry);
+    }
+    return entries_.back().fitted;
+  }
+
+ private:
+  struct Entry {
+    Key key;
+    Fitted fitted;
+    std::size_t bytes = 0;
+    long own = 1;
+  };
+  std::list<Entry> entries_;
+};
+
 std::mutex fitted_mutex;
-std::vector<std::pair<std::string, Fitted>>& fitted_cache() {
-  static std::vector<std::pair<std::string, Fitted>> cache;
+FittedCache<std::string>& fitted_cache() {
+  static FittedCache<std::string> cache;
   return cache;
 }
-
 
 // Crops and downscales `source` to width x height the way `fit` asks.
 // One omitted dimension preserves the aspect ratio; both keep natural size.
@@ -938,17 +980,17 @@ Fitted animated_fit(const DecodedImage& image, float width, float height, ImageF
 
 // Fitted bitmaps by their pixels, fit and size: a capture redrawn on every
 // build is downscaled once. Holding the pixels keeps the key unambiguous.
-struct FittedBitmap {
+struct BitmapKey {
   Pixels source;
   DeepPixels deep_source;
   float width = 0;
   float height = 0;
   ImageFit fit = ImageFit::stretch;
-  Fitted fitted;
+  bool operator==(const BitmapKey&) const = default;
 };
 
-std::vector<FittedBitmap>& fitted_bitmaps() {
-  static std::vector<FittedBitmap> cache;
+FittedCache<BitmapKey>& fitted_bitmaps() {
+  static FittedCache<BitmapKey> cache;
   return cache;
 }
 
@@ -1027,20 +1069,17 @@ std::pair<float, float> add_image(Scene& scene, const Bitmap& bitmap,
     throw std::invalid_argument("bitmap pixels do not match its size");
   const Pixels pixels = bitmap.rgba16 ? Pixels{} : bitmap.rgba;
   std::lock_guard _(fitted_mutex);
-  auto& cache = fitted_bitmaps();
-  const auto found = std::ranges::find_if(cache, [&](const FittedBitmap& entry) {
-    return entry.source == pixels && entry.deep_source == bitmap.rgba16 && entry.width == width &&
-           entry.height == height && entry.fit == fit;
-  });
-  // Decided before the cache changes: erase and push_back invalidate `found`.
-  const bool missing = found == cache.end();
-  if (missing) {
+  BitmapKey key{pixels, bitmap.rgba16, width, height, fit};
+  const Fitted* found = fitted_bitmaps().find(key);
+  if (found == nullptr) {
     const DecodedImage source{static_cast<int>(bitmap.width), static_cast<int>(bitmap.height), {}, pixels,
                               bitmap.rgba16, {}, {}, {}, 0, {}};
-    if (cache.size() >= 16) cache.erase(cache.begin());
-    cache.push_back({pixels, bitmap.rgba16, width, height, fit, fit_image(source, width, height, fit)});
+    Fitted made = fit_image(source, width, height, fit);
+    const bool same = made.deep ? made.deep == bitmap.rgba16 : made.pixels == pixels;
+    found = &fitted_bitmaps().add(std::move(key), std::move(made), same ? 0 : pixel_bytes(pixels, bitmap.rgba16),
+                                  same ? 2 : 1);
   }
-  const Fitted& fitted = missing ? cache.back().fitted : found->fitted;
+  const Fitted& fitted = *found;
   push_fitted(scene, fitted, style);
   return {fitted.width, fitted.height};
 }
@@ -1111,8 +1150,7 @@ bool add_image(Scene& scene, const std::filesystem::path& path, float width, flo
           std::to_string(width) + 'x' + std::to_string(height) + '\x1f' +
           std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count());
     std::lock_guard _(fitted_mutex);
-    for (const auto& [entry_key, fitted] : fitted_cache())
-      if (entry_key == key) return push(fitted);
+    if (const Fitted* found = fitted_cache().find(key)) return push(*found);
   }
 
   bool insufficient = false;
@@ -1121,9 +1159,8 @@ bool add_image(Scene& scene, const std::filesystem::path& path, float width, flo
     fitted = fit_image(*decode_image(path, width, height, 0, 0, false), width, height, fit);
   if (sized) {
     std::lock_guard _(fitted_mutex);
-    auto& cache = fitted_cache();
-    if (cache.size() >= 64) cache.erase(cache.begin());
-    cache.emplace_back(key, fitted);
+    const std::size_t bytes = key.size();
+    (void)fitted_cache().add(std::move(key), fitted, bytes);
   }
   return push(fitted);
 }

@@ -4,6 +4,7 @@
 // library is linked.
 #include "vw/animation.hpp"
 #include "vw/app.hpp"
+#include "vw/cache.hpp"
 #include "vw/host.hpp"
 #include "vw/icon.hpp"
 #include "vw/image.hpp"

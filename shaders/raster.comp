@@ -2,7 +2,8 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba8, set = 0, binding = 0) uniform image2D target_image;
-layout(std430, set = 0, binding = 1) readonly buffer Pixels { uint pixels[]; } source;
+layout(std430, set = 0, binding = 1) readonly buffer Data { uint words[]; } data;
+layout(std430, set = 0, binding = 5) readonly buffer Pixels { uint pixels[]; } source;
 
 layout(push_constant) uniform Raster {
   vec4 bounds;
@@ -11,7 +12,7 @@ layout(push_constant) uniform Raster {
   vec4 clip;
   vec4 params;
   vec4 effect;    // saturation, hue rotation in radians, colorize amount, mask points
-  vec4 colorize;  // colour, and where the mask starts in the pixel buffer
+  vec4 colorize;  // colour, and where the mask starts in the data buffer
   vec4 source;    // the part of the pixels drawn: x, y, width, height in 0..1
 } raster;
 
@@ -109,7 +110,7 @@ vec4 sample_pixel(vec2 coordinate) {
 
 vec2 mask_point(uint index) {
   uint at = floatBitsToUint(raster.colorize.w) + index * 2u;
-  return vec2(uintBitsToFloat(source.pixels[at]), uintBitsToFloat(source.pixels[at + 1u])) * raster.bounds.zw;
+  return vec2(uintBitsToFloat(data.words[at]), uintBitsToFloat(data.words[at + 1u])) * raster.bounds.zw;
 }
 
 // Signed distance to the mask polygon: the nearest edge, inside by the

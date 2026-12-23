@@ -1,3 +1,4 @@
+#include "cache.hpp"
 #include "vw/canvas.hpp"
 #include "vw/animation.hpp"
 #include "image_decode_internal.hpp"
@@ -113,6 +114,9 @@ class Canvas {
   bool matches(std::string_view code, std::uint32_t width, std::uint32_t height) const {
     return code_ == code && width_ == width && height_ == height;
   }
+  std::size_t bytes() const { return std::size_t{width_} * height_ * 4 * 2; }
+  // Whether a scene still holds what it drew.
+  bool shown() const { return bitmap_ && bitmap_->rgba.use_count() > 1; }
   const Bitmap& draw(bool animate) {
     if (bitmap_ && !animate) return *bitmap_;
     deadline_ = Clock::now() + std::chrono::milliseconds(100);
@@ -412,18 +416,44 @@ std::pair<float, float> add_canvas(Scene& scene, std::string_view id,
       style.width < 1 || style.height < 1 || style.width > 8192 || style.height > 8192)
     throw std::invalid_argument("canvas dimensions must be between 1 and 8192");
   static std::mutex mutex;
-  static std::unordered_map<std::string, std::unique_ptr<Canvas>> cache;
+  struct Entry {
+    std::unique_ptr<Canvas> canvas;
+    std::uint64_t used = 0;
+  };
+  static std::unordered_map<std::string, Entry> cache;
+  static std::uint64_t uses = 0;
   const auto width = static_cast<std::uint32_t>(std::ceil(style.width));
   const auto height = static_cast<std::uint32_t>(std::ceil(style.height));
   std::lock_guard _(mutex);
-  auto found = cache.find(std::string(id));
-  if (found == cache.end() || !found->second->matches(code, width, height)) {
-    auto canvas = std::make_unique<Canvas>(std::string(code), std::string(id), width, height);
-    if (found == cache.end() && cache.size() >= 64) cache.clear();
-    cache[std::string(id)] = std::move(canvas);
+  auto& [limit, used] = detail::cache_counters().canvas;
+  Entry& entry = cache[std::string(id)];
+  if (!entry.canvas || !entry.canvas->matches(code, width, height)) {
+    if (entry.canvas) used -= entry.canvas->bytes();
+    entry.canvas.reset();
+    try {
+      entry.canvas = std::make_unique<Canvas>(std::string(code), std::string(id), width, height);
+    } catch (...) {
+      cache.erase(std::string(id));
+      throw;
+    }
+    used += entry.canvas->bytes();
+    entry.used = ++uses;
+    // Each one is a whole JavaScript runtime, however few its pixels.
+    constexpr std::size_t most = 64;
+    while (used > limit || cache.size() > most) {
+      auto oldest = cache.end();
+      for (auto other = cache.begin(); other != cache.end(); ++other)
+        if (&other->second != &entry && !other->second.canvas->shown() &&
+            (oldest == cache.end() || other->second.used < oldest->second.used))
+          oldest = other;
+      if (oldest == cache.end()) break;
+      used -= oldest->second.canvas->bytes();
+      cache.erase(oldest);
+    }
   }
+  entry.used = ++uses;
   const bool animated = animate && style.raster_visible;
-  const Bitmap& bitmap = cache.at(std::string(id))->draw(animated);
+  const Bitmap& bitmap = entry.canvas->draw(animated);
   Rectangle carrier = style;
   carrier.visible = false;
   carrier.width = static_cast<float>(width);

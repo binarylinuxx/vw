@@ -94,7 +94,7 @@ class ToplevelRole final : public Role {
     generated::xdg_toplevel_set_title(display(), toplevel_->id, scene().title);
     generated::xdg_toplevel_set_app_id(display(), toplevel_->id, scene().app_id);
     generated::xdg_surface_set_window_geometry(display(), xdg_surface_->id, 0, 0, width(), height());
-    commit_buffer(*surface(), buffer(), width(), height());
+    commit_frame(*surface(), chain(), frame());
     flush("could not flush reloaded xdg surface");
   }
 
@@ -164,12 +164,10 @@ class ToplevelRole final : public Role {
     }
     if (first) {
       generated::xdg_surface_set_window_geometry(display(), xdg_surface_->id, 0, 0, width(), height());
-      generated::wl_surface_attach(display(), surface()->id, buffer(), 0, 0);
-      generated::wl_surface_damage_buffer(display(), surface()->id, 0, 0,
-                                          static_cast<std::int32_t>(width()),
-                                          static_cast<std::int32_t>(height()));
+      commit_frame(*surface(), chain(), frame());
+    } else {
+      generated::wl_surface_commit(display(), surface()->id);
     }
-    generated::wl_surface_commit(display(), surface()->id);
     flush("could not flush configured xdg surface");
   }
 

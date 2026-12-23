@@ -1,4 +1,5 @@
 #include "vw/text.hpp"
+#include "cache.hpp"
 #include "text_engine.hpp"
 #include "text_internal.hpp"
 
@@ -19,8 +20,6 @@
 namespace vw {
 namespace {
 
-constexpr std::size_t max_cache_entries = 512;
-constexpr std::size_t max_cache_bytes = 32 * 1024 * 1024;
 constexpr float text_scale = 1.0F;
 
 using detail::TextAlign;
@@ -63,6 +62,9 @@ struct TextKey {
   std::uint8_t shift_x = 0;
   std::uint8_t shift_y = 0;
   bool padded = false;
+  // Cut off the left and the top, for ink past the surface's edge.
+  std::uint32_t clip_x = 0;
+  std::uint32_t clip_y = 0;
 
   bool operator==(const TextKey&) const = default;
 };
@@ -87,6 +89,7 @@ struct TextKeyHash {
     hash_combine(seed, static_cast<std::size_t>(key.clusters) | (static_cast<std::size_t>(key.cluster_fonts) << 8U));
     hash_combine(seed, static_cast<std::size_t>(key.shift_x) | (static_cast<std::size_t>(key.shift_y) << 8U) |
                            (static_cast<std::size_t>(key.padded) << 16U));
+    hash_combine(seed, static_cast<std::size_t>(key.clip_x) | (static_cast<std::size_t>(key.clip_y) << 32U));
     return seed;
   }
 };
@@ -108,11 +111,31 @@ std::uint32_t pack_rgb(const std::array<float, 4>& color) {
          static_cast<std::uint32_t>(channel(color[2]));
 }
 
+// The part of a bitmap from (clip_x, clip_y) on: ink left of or above the
+// surface is cut off rather than drawn at a negative position.
+Pixels crop(const TextBitmap& bitmap, std::uint32_t clip_x, std::uint32_t clip_y) {
+  if (clip_x == 0 && clip_y == 0) return bitmap.pixels;
+  const std::uint32_t visible_width = bitmap.width - clip_x;
+  const std::uint32_t visible_height = bitmap.height - clip_y;
+  const std::size_t count = static_cast<std::size_t>(visible_width) * visible_height;
+  std::vector<std::uint32_t> pixels(bitmap.alpha_mask ? (count + 3U) / 4U : count);
+  for (std::uint32_t y = 0; y < visible_height; ++y) {
+    for (std::uint32_t x = 0; x < visible_width; ++x) {
+      const std::size_t src = static_cast<std::size_t>(y + clip_y) * bitmap.width + x + clip_x;
+      const std::size_t dst = static_cast<std::size_t>(y) * visible_width + x;
+      if (bitmap.alpha_mask) {
+        const auto alpha = ((*bitmap.pixels)[src / 4U] >> ((src & 3U) * 8U)) & 255U;
+        pixels[dst / 4U] |= alpha << ((dst & 3U) * 8U);
+      } else pixels[dst] = (*bitmap.pixels)[src];
+    }
+  }
+  return std::make_shared<const std::vector<std::uint32_t>>(std::move(pixels));
+}
+
 class TextRenderer {
  public:
   TextRenderer() {
     cache_.max_load_factor(1.0F);
-    cache_.reserve(max_cache_entries + 16);
   }
 
   TextRenderer(const TextRenderer&) = delete;
@@ -122,18 +145,24 @@ class TextRenderer {
                                            float max_width,
                                            const std::array<float, 4>& color) {
     std::lock_guard _(mutex_);
-    if (const auto found = cache_.find(key); found != cache_.end()) {
-      lru_.splice(lru_.begin(), lru_, found->second.lru);
-      return found->second.bitmap;
+    if (auto found = find(key)) return found;
+    TextKey whole = key;
+    whole.clip_x = whole.clip_y = 0;
+    const bool clipped = key.clip_x != 0 || key.clip_y != 0;
+    std::shared_ptr<const TextBitmap> bitmap = clipped ? find(whole) : nullptr;
+    if (!bitmap) {
+      const detail::TextLayout layout = build_layout(key, size, max_width);
+      bitmap = rasterize(layout, color, key.color_rgb == 0U, key.shift_x, key.shift_y, key.padded);
+      store(whole, bitmap);
     }
-
-    const detail::TextLayout layout = build_layout(key, size, max_width);
-    auto bitmap = rasterize(layout, color, key.color_rgb == 0U, key.shift_x, key.shift_y, key.padded);
-
-    lru_.push_front(key);
-    const std::size_t bytes = bitmap->pixels->size() * sizeof(std::uint32_t);
-    cache_.emplace(key, CacheEntry{bitmap, lru_.begin(), bytes});
-    cache_bytes_ += bytes;
+    if (clipped) {
+      auto part = std::make_shared<TextBitmap>(*bitmap);
+      part->pixels = crop(*bitmap, key.clip_x, key.clip_y);
+      part->width -= key.clip_x;
+      part->height -= key.clip_y;
+      bitmap = std::move(part);
+      store(key, bitmap);
+    }
     evict_if_needed();
     return bitmap;
   }
@@ -161,6 +190,21 @@ class TextRenderer {
   }
 
  private:
+  std::shared_ptr<const TextBitmap> find(const TextKey& key) {
+    const auto found = cache_.find(key);
+    if (found == cache_.end()) return {};
+    lru_.splice(lru_.begin(), lru_, found->second.lru);
+    return found->second.bitmap;
+  }
+
+  void store(const TextKey& key, const std::shared_ptr<const TextBitmap>& bitmap) {
+    lru_.push_front(key);
+    const std::size_t bytes = bitmap->pixels->size() * sizeof(std::uint32_t) + sizeof(TextBitmap) +
+                              2 * (sizeof(TextKey) + key.text.size() + key.family.size());
+    cache_.emplace(key, CacheEntry{bitmap, lru_.begin(), bytes});
+    detail::cache_counters().text.used += bytes;
+  }
+
   static detail::TextLayout build_layout(const TextKey& key, float size, float max_width) {
     detail::FontSpec font;
     font.family = key.family;
@@ -222,11 +266,11 @@ class TextRenderer {
   }
 
   void evict_if_needed() {
-    while (lru_.size() > 1 &&
-           (cache_.size() > max_cache_entries || cache_bytes_ > max_cache_bytes)) {
+    auto& [limit, used] = detail::cache_counters().text;
+    while (lru_.size() > 1 && used > limit) {
       const auto found = cache_.find(lru_.back());
       if (found != cache_.end()) {
-        cache_bytes_ -= found->second.bytes;
+        used -= found->second.bytes;
         cache_.erase(found);
       }
       lru_.pop_back();
@@ -236,33 +280,11 @@ class TextRenderer {
   std::mutex mutex_;
   std::unordered_map<TextKey, CacheEntry, TextKeyHash> cache_;
   std::list<TextKey> lru_;
-  std::size_t cache_bytes_ = 0;
 };
 
 TextRenderer& text_renderer() {
   static TextRenderer renderer;
   return renderer;
-}
-
-// The part of a bitmap from (clip_x, clip_y) on: ink left of or above the
-// surface is cut off rather than drawn at a negative position.
-Pixels crop(const TextBitmap& bitmap, std::uint32_t clip_x, std::uint32_t clip_y) {
-  if (clip_x == 0 && clip_y == 0) return bitmap.pixels;
-  const std::uint32_t visible_width = bitmap.width - clip_x;
-  const std::uint32_t visible_height = bitmap.height - clip_y;
-  const std::size_t count = static_cast<std::size_t>(visible_width) * visible_height;
-  std::vector<std::uint32_t> pixels(bitmap.alpha_mask ? (count + 3U) / 4U : count);
-  for (std::uint32_t y = 0; y < visible_height; ++y) {
-    for (std::uint32_t x = 0; x < visible_width; ++x) {
-      const std::size_t src = static_cast<std::size_t>(y + clip_y) * bitmap.width + x + clip_x;
-      const std::size_t dst = static_cast<std::size_t>(y) * visible_width + x;
-      if (bitmap.alpha_mask) {
-        const auto alpha = ((*bitmap.pixels)[src / 4U] >> ((src & 3U) * 8U)) & 255U;
-        pixels[dst / 4U] |= alpha << ((dst & 3U) * 8U);
-      } else pixels[dst] = (*bitmap.pixels)[src];
-    }
-  }
-  return std::make_shared<const std::vector<std::uint32_t>>(std::move(pixels));
 }
 
 }  // namespace
@@ -272,19 +294,17 @@ struct ShiftedText {
   float size = 0.0F;
   float max_width = 0.0F;
   std::array<float, 4> color{};
-  std::uint32_t clip_x = 0;
-  std::uint32_t clip_y = 0;
 };
 
 bool operator==(const ShiftedText& a, const ShiftedText& b) {
-  return a.key == b.key && a.clip_x == b.clip_x && a.clip_y == b.clip_y && a.color == b.color;
+  return a.key == b.key && a.color == b.color;
 }
 
 Pixels shifted_text(const ShiftedText& text, int quarter_x, int quarter_y) {
   TextKey key = text.key;
   key.shift_x = static_cast<std::uint8_t>(quarter_x);
   key.shift_y = static_cast<std::uint8_t>(quarter_y);
-  return crop(*text_renderer().render(key, text.size, text.max_width, text.color), text.clip_x, text.clip_y);
+  return text_renderer().render(key, text.size, text.max_width, text.color)->pixels;
 }
 
 std::vector<std::size_t> grapheme_offsets(std::string_view text) { return detail::grapheme_offsets(text); }
@@ -376,7 +396,10 @@ std::pair<float, float> add_text(Scene& scene, std::string_view text,
   raster.carrier = carrier_index;
   raster.width = visible_width;
   raster.height = visible_height;
-  raster.rgba = crop(*bitmap, clip_x, clip_y);
+  key.clip_x = clip_x;
+  key.clip_y = clip_y;
+  raster.rgba = clip_x == 0 && clip_y == 0
+      ? bitmap->pixels : text_renderer().render(key, size, options.max_width, style.color)->pixels;
   raster.use_tint = raster.alpha_mask = bitmap->alpha_mask;
   raster.pixel_snap = true;
   if (!options.pixel_snap) {
@@ -385,8 +408,6 @@ std::pair<float, float> add_text(Scene& scene, std::string_view text,
     shifted->size = size;
     shifted->max_width = options.max_width;
     shifted->color = style.color;
-    shifted->clip_x = clip_x;
-    shifted->clip_y = clip_y;
     raster.shifted = std::move(shifted);
   }
   scene.rasters.push_back(std::move(raster));

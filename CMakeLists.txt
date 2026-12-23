@@ -101,7 +101,7 @@ target_compile_definitions(vw-shaderc PRIVATE
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VwShaders.cmake")
 
 # The built-in shaders, compiled to .vws and embedded into libvw.
-set(VW_SHADER_NAMES rounded_rect raster)
+set(VW_SHADER_NAMES rounded_rect raster clear)
 set(VW_SHADER_OUTPUTS)
 foreach(shader IN LISTS VW_SHADER_NAMES)
   vw_compile_shader(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.vws"
@@ -140,6 +140,9 @@ add_library(vw_core ${VW_LIBRARY_TYPE}
   src/animation.cpp
   src/app.cpp
   src/auth.cpp
+  src/cache.cpp
+  src/damage.cpp
+  src/gpu.cpp
   src/outputs.cpp
   src/host.cpp
   src/icon.cpp
@@ -217,7 +220,7 @@ target_compile_options(vw_core PRIVATE -Wall -Wextra -Wpedantic)
 # one defines VW_HAS_<NAME>, which <vw/vw.hpp> uses to include its header.
 set(VW_INSTALL_TARGETS vw_core)
 set(VW_INSTALL_HEADERS
-  include/vw/animation.hpp include/vw/app.hpp include/vw/host.hpp include/vw/icon.hpp
+  include/vw/animation.hpp include/vw/app.hpp include/vw/cache.hpp include/vw/host.hpp include/vw/icon.hpp
   include/vw/image.hpp include/vw/ipc.hpp include/vw/outputs.hpp include/vw/process.hpp
   include/vw/scene.hpp include/vw/text.hpp include/vw/ui.hpp include/vw/vw.hpp
   include/vw/shader.glsl)

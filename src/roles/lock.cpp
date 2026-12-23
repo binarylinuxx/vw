@@ -27,7 +27,7 @@ struct LockOutput {
   client::Proxy* output = nullptr;
   client::Proxy* surface = nullptr;
   client::Proxy* lock_surface = nullptr;
-  client::Proxy* buffer = nullptr;
+  std::shared_ptr<FrameChain> chain;
   Scene scene;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
@@ -108,12 +108,12 @@ class LockRole final : public Role {
     return true;
   }
 
-  bool reload(const Scene& scene, const Frame& frame) override {
+  bool reload(const Scene& scene) override {
     if (&scene != &this->scene()) {
       rebuild(true);
       return true;
     }
-    if (LockOutput* active = find(active_)) present_output(*active, this->scene(), frame);
+    if (LockOutput* active = find(active_)) present_output(*active, this->scene());
     return true;
   }
 
@@ -149,7 +149,6 @@ class LockRole final : public Role {
         if (entry->lock_surface != nullptr)
           generated::ext_session_lock_surface_v1_destroy(display(), entry->lock_surface->id);
         if (entry->surface != nullptr) generated::wl_surface_destroy(display(), entry->surface->id);
-        if (entry->buffer != nullptr) generated::wl_buffer_destroy(display(), entry->buffer->id);
         if (entry->output != nullptr && entry->output->version >= 3)
           generated::wl_output_release(display(), entry->output->id);
       }
@@ -201,7 +200,6 @@ class LockRole final : public Role {
     if (entry.lock_surface != nullptr)
       generated::ext_session_lock_surface_v1_destroy(display(), entry.lock_surface->id);
     if (entry.surface != nullptr) generated::wl_surface_destroy(display(), entry.surface->id);
-    if (entry.buffer != nullptr) generated::wl_buffer_destroy(display(), entry.buffer->id);
     if (entry.output != nullptr) {
       entry.output->set_observer([](client::Proxy& proxy, std::uint32_t opcode,
                                     wire::MessageParser& parser) {
@@ -276,14 +274,15 @@ class LockRole final : public Role {
       if (active_ == entry.global_name) scene() = next;
       return;
     }
-    present_output(entry, next, render(next));
+    present_output(entry, next);
   }
 
-  void present_output(LockOutput& entry, const Scene& scene, const Frame& frame) {
-    if (frame.width != entry.width || frame.height != entry.height)
+  void present_output(LockOutput& entry, const Scene& scene) {
+    if (!entry.chain) entry.chain = make_chain();
+    const Frame frame = render(scene, *entry.chain);
+    if (frame->width != entry.width || frame->height != entry.height)
       throw std::runtime_error("lock buffer does not match configured output dimensions");
-    create_buffer_for(frame, entry.buffer);
-    commit_buffer(*entry.surface, entry.buffer, entry.width, entry.height);
+    commit_frame(*entry.surface, *entry.chain, frame);
     flush("could not flush lock surface");
     entry.scene = scene;
     entry.configured = true;
